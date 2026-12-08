@@ -84,13 +84,12 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None) -> dict:
     phrases, _ = names.hint_terms(hotwords)
     inp = proc.apply_transcription_request(audio, language=language)
     n_chunks = len(inp["audio_chunk_index"])
-    texts, swaps, aligns = [], 0, []
+    hop = proc.feature_extractor.hop_length / proc.feature_extractor.sampling_rate
+    texts, words, swaps, offset = [], [], 0, 0.0
     for b in range(0, n_chunks, CHUNKS_PER_BATCH):
         sub = {k: (v[b:b + CHUNKS_PER_BATCH].to(DEVICE, dtype=model.dtype) if torch.is_floating_point(v) else v[b:b + CHUNKS_PER_BATCH].to(DEVICE))
                for k, v in inp.items() if k != "audio_chunk_index"}
         enc = model.model.encoder(sub["input_features"], attention_mask=sub["attention_mask"], output_hidden_states=True)
-        al = model.get_alignment_logits(enc, sub["input_features"], sub["attention_mask"])
-        aligns.append(type(al)(**{k: v.float().cpu() for k, v in al.items()}))
         base = _texts(model.generate(**sub, num_beams=BEAMS))
         boosted = [""] * len(base)
         rows = [k for k, t in enumerate(base) if t]  # no name proposals on silent chunks
@@ -99,17 +98,22 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None) -> dict:
             lp = NameBoost(tok, phrases, ss["decoder_input_ids"].shape[1], BOOST_ALPHA, DEVICE)
             for k, t in zip(rows, _texts(model.generate(**ss, num_beams=BEAMS, logits_processor=LogitsProcessorList([lp])))):
                 boosted[k] = t
+        final = []
         for k, text in enumerate(base):
             cands = names.candidates(text, boosted[k], hotwords or "")
             if cands:
-                words = text.split()
-                sc = _scores(enc, k, sub["decoder_input_ids"][k].tolist(), [text] + [names.apply(words, c) for c in cands])
+                split = text.split()
+                sc = _scores(enc, k, sub["decoder_input_ids"][k].tolist(), [text] + [names.apply(split, c) for c in cands])
                 text, log = names.choose(text, cands, sc[0], sc[1:], NAME_BONUS)
                 swaps += len(log)
-            texts.append(text)
-    al_all = type(aligns[0])(**{k: torch.cat([x[k] for x in aligns]) for k in aligns[0].keys()})
-    ts = proc.align_word_timestamps(texts, al_all, inp["attention_mask"], language=language, audio_chunk_index=inp["audio_chunk_index"])[0]
-    words = [{"word": " " + w["text"], "start": float(w["timestamp"][0]), "end": float(w["timestamp"][1])} for w in ts["chunks"]]
+            final.append(text)
+        # word times for this batch now (one audio of its chunks), so the alignment scores never pile up
+        al = model.get_alignment_logits(enc, sub["input_features"], sub["attention_mask"])
+        ts = proc.align_word_timestamps(final, al, sub["attention_mask"], language=language, audio_chunk_index=[(0, k) for k in range(len(final))])[0]
+        words += [{"word": " " + w["text"], "start": round(offset + w["timestamp"][0], 2), "end": round(offset + w["timestamp"][1], 2)}
+                  for w in ts["chunks"]]
+        offset += float(sub["attention_mask"].sum()) * hop
+        texts += final
     segments, cur = [], []
     for w in words:  # one segment per sentence
         cur.append(w)
