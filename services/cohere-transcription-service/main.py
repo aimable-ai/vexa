@@ -1,0 +1,151 @@
+"""Batch transcription on Cohere Transcribe 2 (AIM-3036), with the Whisper worker's API:
+POST /v1/audio/transcriptions (multipart `file`, optional `hotwords` and `language`) -> verbose_json with word times.
+
+Cohere takes no hint words, so names are fixed per 35 s chunk (names.py): the plain beam-4 text is kept, a boosted
+decode (boost.py) and Dutch sound-alike matching propose hint names, and Cohere's own score on the chunk's audio
+decides each swap. Word times come from Cohere's alignment heads on the final text.
+"""
+import asyncio
+import logging
+import os
+import subprocess
+import time
+
+import numpy as np
+import torch
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor, LogitsProcessorList
+
+import names
+from boost import NameBoost
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("cohere-transcription")
+
+MODEL_ID = os.getenv("MODEL_ID", "CohereLabs/cohere-transcribe-2.0")
+MODEL_REVISION = os.getenv("MODEL_REVISION", "48365bd792a8542f8a833ee468c261106a9dc80d")
+API_TOKEN = os.getenv("API_TOKEN", "").strip()
+DEFAULT_LANGUAGE = os.getenv("DEFAULT_LANGUAGE", "").strip() or None  # empty: Cohere writes whatever language it hears
+CHUNKS_PER_BATCH = int(os.getenv("CHUNKS_PER_BATCH", "4"))
+BEAMS = int(os.getenv("BEAMS", "4"))
+BOOST_ALPHA = float(os.getenv("BOOST_ALPHA", "2"))
+NAME_BONUS = float(os.getenv("NAME_BONUS", "8"))  # 15 doubled the false names on our test meetings
+SAMPLE_RATE = 16000
+DEVICE = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+
+proc = AutoProcessor.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
+model = AutoModelForSpeechSeq2Seq.from_pretrained(MODEL_ID, revision=MODEL_REVISION, dtype=torch.bfloat16).to(DEVICE).eval()
+tok = proc.tokenizer
+lock = asyncio.Lock()  # one recording at a time on the GPU
+app = FastAPI(title="Cohere transcription service", docs_url=None, redoc_url=None)
+
+
+def check_token(request: Request) -> None:
+    if not API_TOKEN:
+        return
+    auth = request.headers.get("Authorization", "")
+    if request.headers.get("X-API-Key") != API_TOKEN and auth.removeprefix("Bearer ").strip() != API_TOKEN:
+        raise HTTPException(status_code=401, detail="Invalid or missing API token")
+
+
+def decode_audio(data: bytes) -> np.ndarray:
+    out = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0", "-f", "f32le", "-ac", "1", "-ar", str(SAMPLE_RATE), "pipe:1"],
+                         input=data, capture_output=True, check=True).stdout
+    return np.frombuffer(out, dtype=np.float32)
+
+
+def _texts(seqs) -> list[str]:
+    return [t.strip() for t in proc.decode(seqs.sequences if hasattr(seqs, "sequences") else seqs, skip_special_tokens=True)]
+
+
+@torch.inference_mode()
+def _scores(enc, row: int, prompt: list[int], texts: list[str]) -> list[float]:
+    """Cohere's log-probability of each text on chunk `row` (teacher forcing on the kept encoder output)."""
+    eos, pad = tok.eos_token_id, tok.pad_token_id
+    seqs = [prompt + tok(t, add_special_tokens=False).input_ids + [eos] for t in texts]
+    out = []
+    for s in range(0, len(seqs), 16):
+        part = seqs[s:s + 16]; n = len(part); L = max(map(len, part))
+        ids = torch.full((n, L), pad, dtype=torch.long); mask = torch.zeros((n, L), dtype=torch.long)
+        for k, q in enumerate(part):
+            ids[k, :len(q)] = torch.tensor(q); mask[k, :len(q)] = 1
+        ids, mask = ids.to(DEVICE), mask.to(DEVICE)
+        e = type(enc)(last_hidden_state=enc.last_hidden_state[row:row + 1].expand(n, -1, -1),
+                      attention_mask=enc.attention_mask[row:row + 1].expand(n, -1) if enc.attention_mask is not None else None)
+        logits = model(encoder_outputs=e, decoder_input_ids=ids[:, :-1], decoder_attention_mask=mask[:, :-1]).logits.float()
+        lp = torch.log_softmax(logits, -1).gather(-1, ids[:, 1:, None])[..., 0]
+        keep = mask[:, 1:].clone(); keep[:, :len(prompt) - 1] = 0  # transcript tokens and end only
+        out += (lp * keep).sum(-1).tolist()
+    return out
+
+
+@torch.inference_mode()
+def transcribe(audio: np.ndarray, hotwords: str, language: str | None) -> dict:
+    phrases, _ = names.hint_terms(hotwords)
+    inp = proc.apply_transcription_request(audio, language=language)
+    n_chunks = len(inp["audio_chunk_index"])
+    texts, swaps, aligns = [], 0, []
+    for b in range(0, n_chunks, CHUNKS_PER_BATCH):
+        sub = {k: (v[b:b + CHUNKS_PER_BATCH].to(DEVICE, dtype=model.dtype) if torch.is_floating_point(v) else v[b:b + CHUNKS_PER_BATCH].to(DEVICE))
+               for k, v in inp.items() if k != "audio_chunk_index"}
+        enc = model.model.encoder(sub["input_features"], attention_mask=sub["attention_mask"], output_hidden_states=True)
+        al = model.get_alignment_logits(enc, sub["input_features"], sub["attention_mask"])
+        aligns.append(type(al)(**{k: v.float().cpu() for k, v in al.items()}))
+        base = _texts(model.generate(**sub, num_beams=BEAMS))
+        boosted = [""] * len(base)
+        rows = [k for k, t in enumerate(base) if t]  # no name proposals on silent chunks
+        if rows and phrases:
+            ss = {k: v[rows] for k, v in sub.items()}
+            lp = NameBoost(tok, phrases, ss["decoder_input_ids"].shape[1], BOOST_ALPHA, DEVICE)
+            for k, t in zip(rows, _texts(model.generate(**ss, num_beams=BEAMS, logits_processor=LogitsProcessorList([lp])))):
+                boosted[k] = t
+        for k, text in enumerate(base):
+            cands = names.candidates(text, boosted[k], hotwords or "")
+            if cands:
+                words = text.split()
+                sc = _scores(enc, k, sub["decoder_input_ids"][k].tolist(), [text] + [names.apply(words, c) for c in cands])
+                text, log = names.choose(text, cands, sc[0], sc[1:], NAME_BONUS)
+                swaps += len(log)
+            texts.append(text)
+    al_all = type(aligns[0])(**{k: torch.cat([x[k] for x in aligns]) for k in aligns[0].keys()})
+    ts = proc.align_word_timestamps(texts, al_all, inp["attention_mask"], language=language, audio_chunk_index=inp["audio_chunk_index"])[0]
+    words = [{"word": " " + w["text"], "start": float(w["timestamp"][0]), "end": float(w["timestamp"][1])} for w in ts["chunks"]]
+    segments, cur = [], []
+    for w in words:  # one segment per sentence
+        cur.append(w)
+        if w["word"].rstrip().endswith((".", "?", "!")):
+            segments.append(cur); cur = []
+    if cur:
+        segments.append(cur)
+    return {
+        "text": " ".join(t for t in texts if t),
+        "language": language,  # Cohere names no language when it detects one
+        "duration": round(len(audio) / SAMPLE_RATE, 2),
+        "segments": [{"id": i, "start": s[0]["start"], "end": s[-1]["end"], "text": "".join(w["word"] for w in s), "words": s}
+                     for i, s in enumerate(segments)],
+        "name_swaps": swaps,
+    }
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "model": MODEL_ID, "revision": MODEL_REVISION, "device": DEVICE}
+
+
+@app.post("/v1/audio/transcriptions", dependencies=[Depends(check_token)])
+async def transcriptions(file: UploadFile = File(...), hotwords: str | None = Form(None), language: str | None = Form(None)):
+    try:
+        audio = decode_audio(await file.read())
+    except subprocess.CalledProcessError as exc:
+        raise HTTPException(status_code=400, detail=f"could not decode audio: {exc.stderr[:200]!r}")
+    async with lock:
+        t0 = time.time()
+        result = await asyncio.to_thread(transcribe, audio, hotwords or "", language or DEFAULT_LANGUAGE)
+    logger.info("%.0f s audio in %.1f s, %d name swaps, language %s", len(audio) / SAMPLE_RATE, time.time() - t0,
+                result["name_swaps"], result["language"])
+    return result
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
