@@ -403,7 +403,8 @@ export async function joinGoogleMeeting(
         log(`Humanized click failed for '${label}' (${e}); falling back to synthetic click.`);
       }
     }
-    await handle.click();
+    // A covered control fails in seconds instead of Playwright's 30 s default (AIM-3035).
+    await handle.click({ timeout: 2000 });
   };
 
   // Fill a text field via humanized click+paste, falling back to page.fill.
@@ -505,6 +506,13 @@ export async function joinGoogleMeeting(
     await page.screenshot({ path: '/app/storage/screenshots/bot-checkpoint-0-name-field-found.png', fullPage: true });
 
     await fillField(nameHandle!, nameFieldSelector, botName, "name");
+
+    // Meet's "Receive desktop notifications" popup covers the mic button (AIM-3035).
+    const notNow = await page.waitForSelector('button:has-text("Not now")', { timeout: 2000 }).catch(() => null);
+    if (notNow) {
+      await clickHandle(notNow, "notifications_not_now").catch(() => {});
+      log("Dismissed Meet's notifications popup.");
+    }
 
     // Mute mic and camera if available
     try {
