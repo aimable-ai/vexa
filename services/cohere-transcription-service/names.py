@@ -35,10 +35,10 @@ def hint_terms(hot: str) -> tuple[list[str], dict[str, str]]:
 def skel(s: str) -> str:
     """Consonant skeleton with Dutch sound classes; a starting vowel or h is kept as V."""
     s = norm(s)
-    if not s:
-        return ""
     for a, b in (("sch", "s"), ("ch", "g"), ("ck", "k"), ("ph", "f"), ("th", "t"), ("dt", "t"), ("ij", "")):
         s = s.replace(a, b)
+    if not s:  # also "ij" alone
+        return ""
     cls = {"m": "N", "n": "N", "b": "P", "p": "P", "d": "T", "t": "T", "g": "K", "k": "K", "c": "K", "q": "K",
            "f": "F", "v": "F", "w": "F", "s": "S", "z": "S", "x": "KS", "l": "L", "r": "R", "j": "J"}
     out = "V" if s[0] in "aeiouyh" else ""
@@ -58,9 +58,16 @@ def fuzzy_proposals(words, phrases, surf):
     a = [norm(w) for w in words]; terms = set(surf); out = set()
     targets = {surf[t]: t for t in terms if t.isalpha()}
     for p in phrases:
-        ws = [w for w in p.split() if norm(w) in terms]
-        if len(ws) >= 2:
-            targets[" ".join(surf[norm(w)] for w in ws)] = "".join(norm(w) for w in ws)
+        ws = p.split(); idx = [k for k, w in enumerate(ws) if norm(w) in terms]
+        spans = [ws[idx[0]:idx[-1] + 1]] if len(idx) >= 2 else []  # the full name, particles included
+        for k in idx:  # a surname with its particles: "van der Berg"
+            start = k
+            while start > 0 and norm(ws[start - 1]) in PARTICLES:
+                start -= 1
+            if start < k:
+                spans.append(ws[start:k + 1])
+        for span in spans:
+            targets[" ".join(surf.get(norm(w), w) for w in span)] = "".join(norm(w) for w in span)
     tk = {nm: skel(t) for nm, t in targets.items()}
     for n in (1, 2, 3):
         for i in range(len(words) - n + 1):
@@ -86,10 +93,14 @@ def boost_proposals(words, boosted, surf):
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=a, b=b, autojunk=False).get_opcodes():
         if tag == "equal":
             continue
-        nb = [t for t in b[j1:j2] if t in terms]
-        if not nb or max(i2 - i1, j2 - j1) > MAX_DIFF:
+        idx = [k for k in range(j1, j2) if b[k] in terms]
+        if not idx or max(i2 - i1, j2 - j1) > MAX_DIFF:
             continue
-        name = " ".join(surf[t] for t in nb)
+        start = idx[0]
+        while start > j1 and b[start - 1] in PARTICLES:
+            start -= 1
+        # first to last hint word, with particles and the words between them ("van der Berg")
+        name = " ".join(surf.get(b[k]) or re.sub(r"[^\w'-]+$", "", boosted[k]) for k in range(start, idx[-1] + 1))
         for i in range(i1, i2 + 1):
             for j in range(i, min(i2, i + MAX_SPAN) + 1):
                 if (j == i and i2 > i1) or _same(a[i:j], name):
