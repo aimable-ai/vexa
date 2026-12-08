@@ -135,7 +135,7 @@ async def health():
 @app.post("/v1/audio/transcriptions", dependencies=[Depends(check_token)])
 async def transcriptions(file: UploadFile = File(...), hotwords: str | None = Form(None), language: str | None = Form(None)):
     try:
-        audio = decode_audio(await file.read())
+        audio = await asyncio.to_thread(decode_audio, await file.read())
     except subprocess.CalledProcessError as exc:
         raise HTTPException(status_code=400, detail=f"could not decode audio: {exc.stderr[:200]!r}")
     async with lock:
