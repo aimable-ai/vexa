@@ -338,6 +338,9 @@ export function withPinnedMeetLocale(meetingUrl: string, locale: string): string
   }
 }
 
+/** A covered mic or camera toggle is skipped in seconds, not after Playwright's 30 s default (AIM-3035). */
+const TOGGLE_CLICK_MS = 2000;
+
 export async function joinGoogleMeeting(
   page: Page,
   meetingUrl: string,
@@ -394,7 +397,7 @@ export async function joinGoogleMeeting(
 
   // Click a resolved element handle via humanized motion, falling back to a
   // synthetic handle click if humanized interaction is off or errors.
-  const clickHandle = async (handle: ElementHandle<Element>, label: string): Promise<void> => {
+  const clickHandle = async (handle: ElementHandle<Element>, label: string, timeout?: number): Promise<void> => {
     if (humanizer) {
       try {
         await humanizer.navigateAndClick(page, handle);
@@ -403,8 +406,7 @@ export async function joinGoogleMeeting(
         log(`Humanized click failed for '${label}' (${e}); falling back to synthetic click.`);
       }
     }
-    // A covered control fails in seconds instead of Playwright's 30 s default (AIM-3035).
-    await handle.click({ timeout: 2000 });
+    await handle.click({ timeout });
   };
 
   // Fill a text field via humanized click+paste, falling back to page.fill.
@@ -430,7 +432,7 @@ export async function joinGoogleMeeting(
     const selector = botConfig.keepCameraOn ? 'button[aria-label*="Turn on camera"]' : googleCameraButtonSelectors[0];
     try {
       const cameraHandle = await page.waitForSelector(selector, { timeout });
-      if (cameraHandle) { await clickHandle(cameraHandle, "camera"); log(botConfig.keepCameraOn ? "Camera turned on." : "Camera turned off."); }
+      if (cameraHandle) { await clickHandle(cameraHandle, "camera", TOGGLE_CLICK_MS); log(botConfig.keepCameraOn ? "Camera turned on." : "Camera turned off."); }
     } catch (e) {
       log(botConfig.keepCameraOn ? "Camera already on or not found." : "Camera already off or not found.");
     }
@@ -451,7 +453,7 @@ export async function joinGoogleMeeting(
     // Mute mic and camera if visible
     try {
       const micHandle = await page.waitForSelector(googleMicrophoneButtonSelectors[0], { timeout: 3000 });
-      if (micHandle) { await clickHandle(micHandle, "microphone"); log("Microphone muted."); }
+      if (micHandle) { await clickHandle(micHandle, "microphone", TOGGLE_CLICK_MS); log("Microphone muted."); }
     } catch (e) {
       log("Microphone already muted or not found.");
     }
@@ -510,14 +512,14 @@ export async function joinGoogleMeeting(
     // Meet's "Receive desktop notifications" popup covers the mic button (AIM-3035).
     const notNow = await page.waitForSelector('button:has-text("Not now")', { timeout: 2000 }).catch(() => null);
     if (notNow) {
-      await clickHandle(notNow, "notifications_not_now").catch(() => {});
+      await clickHandle(notNow, "notifications_not_now", TOGGLE_CLICK_MS).catch(() => {});
       log("Dismissed Meet's notifications popup.");
     }
 
     // Mute mic and camera if available
     try {
       const micHandle = await page.waitForSelector(googleMicrophoneButtonSelectors[0], { timeout: 1000 });
-      if (micHandle) await clickHandle(micHandle, "microphone");
+      if (micHandle) await clickHandle(micHandle, "microphone", TOGGLE_CLICK_MS);
     } catch (e) {
       log("Microphone already muted or not found.");
     }
