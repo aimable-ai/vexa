@@ -29,6 +29,7 @@ DEFAULT_LANGUAGE = os.getenv("DEFAULT_LANGUAGE", "").strip() or None  # empty: C
 CHUNKS_PER_BATCH = int(os.getenv("CHUNKS_PER_BATCH", "4"))
 BEAMS = int(os.getenv("BEAMS", "4"))
 BOOST_ALPHA = float(os.getenv("BOOST_ALPHA", "2"))
+LIVE_BEAMS = int(os.getenv("LIVE_BEAMS", "1"))
 NAME_BONUS = float(os.getenv("NAME_BONUS", "8"))  # 15 doubled the false names on our test meetings
 SAMPLE_RATE = 16000
 DEVICE = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
@@ -80,7 +81,11 @@ def _scores(enc, row: int, prompt: list[int], texts: list[str]) -> list[float]:
 
 
 @torch.inference_mode()
-def transcribe(audio: np.ndarray, hotwords: str, language: str | None) -> dict:
+def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: bool = False, closing: bool = True) -> dict:
+    """Batch: beam search, names proposed by the boosted decode and sound-alike matching. Live (short windows the bot
+    resubmits every ~2 s): faster decode, sound-alike proposals only, and while the turn is open (`closing` false) the
+    last two words are left alone, as they may be cut mid-word."""
+    beams = LIVE_BEAMS if live else BEAMS
     phrases, _ = names.hint_terms(hotwords)
     inp = proc.apply_transcription_request(audio, language=language)
     n_chunks = len(inp["audio_chunk_index"])
@@ -90,17 +95,20 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None) -> dict:
         sub = {k: (v[b:b + CHUNKS_PER_BATCH].to(DEVICE, dtype=model.dtype) if torch.is_floating_point(v) else v[b:b + CHUNKS_PER_BATCH].to(DEVICE))
                for k, v in inp.items() if k != "audio_chunk_index"}
         enc = model.model.encoder(sub["input_features"], attention_mask=sub["attention_mask"], output_hidden_states=True)
-        base = _texts(model.generate(**sub, num_beams=BEAMS))
+        base = _texts(model.generate(**sub, num_beams=beams))
         boosted = [""] * len(base)
         rows = [k for k, t in enumerate(base) if t]  # no name proposals on silent chunks
-        if rows and phrases:
+        if rows and phrases and not live:
             ss = {k: v[rows] for k, v in sub.items()}
             lp = NameBoost(tok, phrases, ss["decoder_input_ids"].shape[1], BOOST_ALPHA, DEVICE)
-            for k, t in zip(rows, _texts(model.generate(**ss, num_beams=BEAMS, logits_processor=LogitsProcessorList([lp])))):
+            for k, t in zip(rows, _texts(model.generate(**ss, num_beams=beams, logits_processor=LogitsProcessorList([lp])))):
                 boosted[k] = t
         final = []
         for k, text in enumerate(base):
             cands = names.candidates(text, boosted[k], hotwords or "")
+            if not closing and b + k == n_chunks - 1:
+                last = len(text.split()) - 2
+                cands = [c for c in cands if all(j <= last for _, j, _ in c)]
             if cands:
                 split = text.split()
                 sc = _scores(enc, k, sub["decoder_input_ids"][k].tolist(), [text] + [names.apply(split, c) for c in cands])
@@ -137,14 +145,15 @@ async def health():
 
 
 @app.post("/v1/audio/transcriptions", dependencies=[Depends(check_token)])
-async def transcriptions(file: UploadFile = File(...), hotwords: str | None = Form(None), language: str | None = Form(None)):
+async def transcriptions(file: UploadFile = File(...), hotwords: str | None = Form(None), language: str | None = Form(None),
+                         mode: str = Form("batch"), closing: bool = Form(True)):
     try:
         audio = await asyncio.to_thread(decode_audio, await file.read())
     except subprocess.CalledProcessError as exc:
         raise HTTPException(status_code=400, detail=f"could not decode audio: {exc.stderr[:200]!r}")
     async with lock:
         t0 = time.time()
-        result = await asyncio.to_thread(transcribe, audio, hotwords or "", language or DEFAULT_LANGUAGE)
+        result = await asyncio.to_thread(transcribe, audio, hotwords or "", language or DEFAULT_LANGUAGE, mode == "live", closing)
     logger.info("%.0f s audio in %.1f s, %d name swaps, language %s", len(audio) / SAMPLE_RATE, time.time() - t0,
                 result["name_swaps"], result["language"])
     return result
