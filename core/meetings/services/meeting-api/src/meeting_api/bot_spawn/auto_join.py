@@ -78,7 +78,8 @@ def _parse_iso(value: Any) -> Optional[datetime]:
 
 def due_rows(rows: list[dict], *, now: datetime,
              lead_s: float = DEFAULT_LEAD_S, grace_s: float = DEFAULT_GRACE_S,
-             retry_backoff_s: float = DEFAULT_RETRY_BACKOFF_S) -> list[dict]:
+             retry_backoff_s: float = DEFAULT_RETRY_BACKOFF_S,
+             teams_lead_s: Optional[float] = None) -> list[dict]:
     """The PURE due-filter over ``scheduled`` rows: auto_join on (absent = on), a joinable link,
     ``scheduled_at`` inside [start - lead, start + grace], past any error backoff, and past the
     backoff owed to the LAST DISPATCH ATTEMPT for this occurrence (``auto_join_last_attempt``).
@@ -116,7 +117,9 @@ def due_rows(rows: list[dict], *, now: datetime,
         at = _parse_iso(data.get("scheduled_at"))
         if at is None:
             continue
-        if now < at - timedelta(seconds=lead_s) or now > at + timedelta(seconds=grace_s):
+        # Teams bots reach the lobby in under 30 s; Meet needs slack for Google's refusals (AIM-3035).
+        lead = teams_lead_s if teams_lead_s is not None and row.get("platform") == "teams" else lead_s
+        if now < at - timedelta(seconds=lead) or now > at + timedelta(seconds=grace_s):
             continue
         retry_at = _parse_iso(data.get("auto_join_next_retry"))
         if retry_at is not None and now < retry_at:
@@ -228,6 +231,7 @@ async def auto_join_tick(
     transcribe_gate: Optional[Callable[[], Optional[str]]] = None,
     now: Optional[datetime] = None,
     lead_s: float = DEFAULT_LEAD_S,
+    teams_lead_s: Optional[float] = None,
     grace_s: float = DEFAULT_GRACE_S,
     retry_backoff_s: float = DEFAULT_RETRY_BACKOFF_S,
     token_secret: Optional[str] = None,
@@ -256,7 +260,7 @@ async def auto_join_tick(
 
     rows = await repo.list_scheduled_meetings()
     due = due_rows(rows, now=now, lead_s=lead_s, grace_s=grace_s,
-                   retry_backoff_s=retry_backoff_s)
+                   retry_backoff_s=retry_backoff_s, teams_lead_s=teams_lead_s)
     counters = {"due": len(due), "spawned": 0, "already": 0, "errors": 0,
                 "skipped_uncapped": 0, "skipped_live": 0, "stopped": 0}
     # Duplicate-dispatch guard (defense in depth behind create_meeting_guarded's dedup): a bot

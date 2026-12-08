@@ -543,6 +543,7 @@ def _attach_background_loops(
     # The DEFAULT lives in one place (``auto_join.DEFAULT_LEAD_S``) so the sweep's own default and
     # the entrypoint's env fallback can never drift apart. Deploy values may still override it.
     auto_join_lead = float(os.getenv("AUTO_JOIN_LEAD_S", str(DEFAULT_LEAD_S)))
+    auto_join_teams_lead = float(os.environ["AUTO_JOIN_LEAD_S_TEAMS"]) if os.getenv("AUTO_JOIN_LEAD_S_TEAMS") else None
     auto_join_grace = float(os.getenv("AUTO_JOIN_GRACE_S", "600"))
     auto_join_backoff = float(os.getenv("AUTO_JOIN_RETRY_BACKOFF_S", "300"))
     admin_api_url = (os.getenv("ADMIN_API_URL") or "").rstrip("/")
@@ -592,7 +593,7 @@ def _attach_background_loops(
                 authority=service_authority,
                 fetch_bot_context=fetch_bot_context,
                 publish_status=publish_status,
-                lead_s=auto_join_lead, grace_s=auto_join_grace,
+                lead_s=auto_join_lead, teams_lead_s=auto_join_teams_lead, grace_s=auto_join_grace,
                 retry_backoff_s=auto_join_backoff,
                 token_secret=os.getenv("ADMIN_TOKEN") or None,
                 redis_url=os.getenv("REDIS_URL"),

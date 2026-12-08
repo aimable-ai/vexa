@@ -28,6 +28,10 @@ import { googleJoinRefusedIndicators } from "./selectors";
 /** Reason code at the head of every refusal message; the bot restarts its worker on it. */
 export const GOOGLE_JOIN_REFUSED = "google_meet_join_refused";
 
+/** In Meet's 403 body when the meeting admits no guests from a browser: every knock gets it, so the
+ *  bot stops at once, and the message leaves out GOOGLE_JOIN_REFUSED so the worker does not restart. */
+export const GOOGLE_GUEST_BLOCKED = "cannot resolve this meeting due to the client";
+
 /** Knocks per join, the first included. Meet's refusal is flaky; a meeting that refuses every one of
  *  these is reported as refused rather than knocked on until the lobby budget runs out. */
 export const GOOGLE_JOIN_MAX_KNOCKS = 3;
@@ -38,6 +42,7 @@ const REFUSING_RPC = /(MeetingSpaceService\/ResolveMeetingSpace|MeetingDeviceSer
 // Per page: the refused call of the CURRENT knock ("<call> answered HTTP 403"), and whether the
 // response listener is already attached. WeakMap/WeakSet so nothing outlives the page.
 const refusedCall = new WeakMap<object, string>();
+const guestBlocked = new WeakMap<object, Promise<boolean>>();
 const watched = new WeakSet<object>();
 
 /**
@@ -55,6 +60,7 @@ export function watchGoogleJoinRefusal(page: Page): void {
       if (call) {
         const what = `${call.split("/")[1]} answered HTTP 403`;
         refusedCall.set(key, what);
+        guestBlocked.set(key, Promise.resolve().then(() => response.body()).then((b) => b.includes(GOOGLE_GUEST_BLOCKED)).catch(() => false));
         log(`🚫 Google Meet refused the join: ${what}`);
       }
     } catch { /* a response we cannot read is not evidence */ }
@@ -64,13 +70,22 @@ export function watchGoogleJoinRefusal(page: Page): void {
 /** Forget the previous knock's refusal before knocking again on the same page. */
 export function resetGoogleJoinRefusal(page: Page): void {
   refusedCall.delete(page as unknown as object);
+  guestBlocked.delete(page as unknown as object);
 }
 
 /** What shows Meet refused this knock, or null. Either signal alone is enough. */
 export async function checkForGoogleJoinRefused(page: Page): Promise<string | null> {
   const evidence: string[] = [];
   const call = refusedCall.get(page as unknown as object);
-  if (call) evidence.push(call);
+  if (call) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const blocked = await Promise.race([
+      guestBlocked.get(page as unknown as object) ?? false,
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), 2000); }),
+    ]);
+    clearTimeout(timer);
+    evidence.push(blocked ? `${call}: ${GOOGLE_GUEST_BLOCKED}` : call);
+  }
   for (const selector of googleJoinRefusedIndicators) {
     const visible = await page.locator(selector).first().isVisible().catch(() => false);
     if (visible) {
@@ -84,14 +99,20 @@ export async function checkForGoogleJoinRefused(page: Page): Promise<string | nu
 /** One refused knock. A typed `denial`: Meet said no, and no host was ever asked. */
 export class GoogleJoinRefusedError extends AdmissionError {
   readonly evidence: string;
+  /** The meeting admits no guests from a browser (GOOGLE_GUEST_BLOCKED): no knock can pass. */
+  readonly guestBlocked: boolean;
   constructor(evidence: string, knocks = 1) {
+    const guestBlocked = evidence.includes(GOOGLE_GUEST_BLOCKED);
     super(
       "denial",
-      `${GOOGLE_JOIN_REFUSED}: Google Meet refused the join on ${knocks} of ${knocks} knock${knocks === 1 ? "" : "s"} (${evidence}); ` +
+      (guestBlocked
+        ? `Google Meet refused the join: this meeting does not admit guests joining from a browser (${evidence}); `
+        : `${GOOGLE_JOIN_REFUSED}: Google Meet refused the join on ${knocks} of ${knocks} knock${knocks === 1 ? "" : "s"} (${evidence}); `) +
         `the host never received a request to admit the bot`,
     );
     this.name = "GoogleJoinRefusedError";
     this.evidence = evidence;
+    this.guestBlocked = guestBlocked;
   }
 }
 
@@ -148,7 +169,7 @@ export async function knockUntilGoogleAccepts(
       }
       if (!(e instanceof GoogleJoinRefusedError)) throw e;
       refusals++;
-      if (refusals >= GOOGLE_JOIN_MAX_KNOCKS || deadline - now() <= 0) {
+      if (e.guestBlocked || refusals >= GOOGLE_JOIN_MAX_KNOCKS || deadline - now() <= 0) {
         // The host already saw a request: end as that, not as a refusal that restarts the worker.
         throw expired ?? new GoogleJoinRefusedError(e.evidence, refusals);
       }
