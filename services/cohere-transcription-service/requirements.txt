@@ -1,8 +1,8 @@
 # Cohere Transcribe 2 needs transformers main (CohereAsrV2); pinned to the commit we tested.
 transformers @ https://github.com/huggingface/transformers/archive/4d3c8dcf9064055d92f5ff36b6b5e25706cb79c0.zip
-accelerate
-soundfile
-librosa
-fastapi
-uvicorn
-python-multipart
+accelerate==1.16.0
+soundfile==0.14.0
+librosa==0.11.0
+fastapi==0.165.2
+uvicorn==0.56.0
+python-multipart==0.0.34

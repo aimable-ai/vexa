@@ -18,7 +18,15 @@ Word times come from Cohere's alignment heads on the final text.
 API_TOKEN=... HF_TOKEN=... docker compose up -d --build
 ```
 
-The model (about 4 GB) downloads into `./models` on first start. Set the platform's `MEETING_STT_BATCH_URL` to `http://<host>:8084` and `MEETING_STT_BATCH_TOKEN` to the token.
+The model (about 4 GB) downloads into `./models` on first start. Set the platform's `MEETING_STT_COHERE_URL` to `http://<host>:8084` and `MEETING_STT_COHERE_TOKEN` to the token.
+
+Docker publishes 8084 on every interface (IPv4 and IPv6), so allow only Aimable hosts, as for Whisper on 8083. On the GPU box
+the allow-list is the root-owned `/usr/local/sbin/aimable-gpu-firewall`: add the port to its `PORTS` line, then
+
+```bash
+sudo systemctl restart aimable-gpu-firewall
+curl -m 5 http://<host>:8084/health   # from a host outside the allow-list: must time out
+```
 
 | Env | Default | |
 |---|---|---|

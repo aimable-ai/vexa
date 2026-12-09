@@ -6,6 +6,7 @@ decode (boost.py) and Dutch sound-alike matching propose hint names, and Cohere'
 decides each swap. Word times come from Cohere's alignment heads on the final text.
 """
 import asyncio
+import hmac
 import logging
 import os
 import subprocess
@@ -77,8 +78,9 @@ app = FastAPI(title="Cohere transcription service", docs_url=None, redoc_url=Non
 def check_token(request: Request) -> None:
     if not API_TOKEN:
         return
-    auth = request.headers.get("Authorization", "")
-    if request.headers.get("X-API-Key") != API_TOKEN and auth.removeprefix("Bearer ").strip() != API_TOKEN:
+    auth = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+    key = request.headers.get("X-API-Key", "")
+    if not (hmac.compare_digest(key.encode(), API_TOKEN.encode()) or hmac.compare_digest(auth.encode(), API_TOKEN.encode())):
         raise HTTPException(status_code=401, detail="Invalid or missing API token")
 
 
