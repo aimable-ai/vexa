@@ -98,10 +98,11 @@ const RETENTION_MS = 120_000;
 /** How many separate scans a roster name must appear in before elimination may use it. A name that
  *  flickered once through a rotting selector is not a participant. */
 export const TRACK_NAME_ROSTER_SIGHTINGS = envNumber('VEXA_TRACK_NAME_ROSTER_SIGHTINGS', 2);
-/** How long the roster must have shown NO NEW NAME before an elimination may be drawn from it.
- *  Elimination is a last resort and must be taken LATE: a roster fills one name at a time, so it
- *  passes through states that look decidable and are not. */
-export const TRACK_NAME_ROSTER_SETTLE_MS = envNumber('VEXA_TRACK_NAME_ROSTER_SETTLE_MS', 5000);
+/** How long the roster must have shown NO NEW NAME, and the unnamed track been audible, before an
+ *  elimination may be drawn from it. Elimination is a last resort and must be taken LATE: a roster
+ *  fills one name at a time, so it passes through states that look decidable and are not. Two Teams
+ *  roster scans (one every 5 s): a newcomer's audio can arrive a full scan before their name does. */
+export const TRACK_NAME_ROSTER_SETTLE_MS = envNumber('VEXA_TRACK_NAME_ROSTER_SETTLE_MS', 10_000);
 
 /**
  * Names that must never become a speaker, checked HERE as well as at the platform guard.
@@ -777,11 +778,10 @@ export class TrackNamer {
   /** Can this track's leading candidate be believed yet? */
   private evaluate(trackId: string, atMs: number): void {
     const existing = this.named.get(trackId);
-    // A track named by ELIMINATION may still be re-examined, for one purpose only: to upgrade the
-    // record when direct evidence arrives for the same name. Elimination can beat the evidence path
-    // to the punch — on the m36 tape a track was labelled [elimination] while holding 46.9 s of its
-    // own unambiguous DOM evidence, so the audit trail understated its own confidence and read as
-    // the weaker claim. The NAME never changes here; only the account of how it was reached.
+    // A track named by ELIMINATION is still re-examined: direct evidence is the stronger claim.
+    // Evidence for the same name upgrades the record — on the m36 tape a track was labelled
+    // [elimination] while holding 46.9 s of its own unambiguous DOM evidence. Evidence for a
+    // DIFFERENT name replaces it: elimination only argued that nobody else could be this track.
     if (existing && existing.source === 'evidence') return;
     const byName = this.evidence.get(trackId);
     if (!byName) return;
@@ -825,11 +825,22 @@ export class TrackNamer {
     for (const [, m] of this.evidence) { const e = m.get(lead.name); if (e) nameTotal += e.supportMs; }
     if (nameTotal > 0 && lead.supportMs / nameTotal < this.minOwnerShare) return;
     if (existing) {
-      // Same name, better provenance: upgrade in place. A DIFFERENT name is never accepted — an
-      // elimination that has already been published is not overturned by later evidence, it is a
-      // contradiction worth seeing rather than silently resolving.
+      // A different name: release the eliminated one and bind the evidence. bind() announces the
+      // new name so the host repaints the track's rows, and re-tests elimination for the freed name.
+      // Only while every other heard track is named — an eliminated track's own tile may never
+      // light, so lag bleed from an unnamed neighbour would face no competing evidence — and never
+      // under a later epoch that already carries this track's name.
       if (existing.name !== this.canonicalCase(lead.name) && existing.name !== lead.name) {
-        this.log(`track ${trackId} evidence names "${lead.name}" but it was already eliminated to "${existing.name}" — keeping the published name`);
+        const othersNamed = this.order.every((t) => t === trackId || this.named.has(t));
+        const hasSuccessor = [...this.named.values()].some((n) => n.successorOf === trackId);
+        if (!othersNamed || hasSuccessor) {
+          this.log(`track ${trackId} evidence names "${lead.name}" but it was eliminated to "${existing.name}" — keeping it for now`);
+          return;
+        }
+        for (const [name, holder] of this.owner) if (holder === trackId) this.owner.delete(name);
+        this.named.delete(trackId);
+        this.bind(trackId, lead.name, 'evidence', share, ranked, atMs,
+          `replaces elimination "${existing.name}"; ${Math.round(lead.supportMs)}ms over ${lead.episodes} episode(s), share ${share.toFixed(2)}`);
         return;
       }
       existing.source = 'evidence';
@@ -963,7 +974,11 @@ export class TrackNamer {
     // corroborating and the second appearing it looks exactly like a decidable 1-and-1. Eliminating
     // there is a race, not an argument — on the real m30 tape it produced the RIGHT answer for
     // entirely the WRONG reason, which is how it stayed invisible.
-    if (Math.max(atMs, this.newest) - this.rosterChangedAt < this.rosterSettleMs) return;
+    // Quiet SINCE THE TRACK WAS HEARD, not only since the last roster change: a newcomer's audio
+    // reaches us before their roster entry does, so a roster that was quiet before they joined says
+    // nothing about whether their own name is in it yet.
+    const quietSince = Math.max(this.rosterChangedAt, this.trackFirstSeen.get(unnamed[0]) ?? -Infinity);
+    if (Math.max(atMs, this.newest) - quietSince < this.rosterSettleMs) return;
     const unclaimed = [...this.roster.keys()]
       .filter((n) => !this.owner.has(n) && !this.owner.has(this.canonicalCase(n)));
     if (unclaimed.length !== 1) return;

@@ -49,6 +49,8 @@ export interface TeamsCsrcGmeetPipelineOptions {
   /** Evaluation/telemetry seam: every frame the smoothed channelizer actually routes. */
   onRoutedFrame?: (frame: TeamsCsrcVirtualFrame) => void;
   onError?: (error: unknown) => void;
+  /** Naming decisions (how each track got its name), for the bot log. */
+  log?: (message: string) => void;
   /** Our own Teams display name; the existing namer excludes it from human identity. */
   selfName?: string;
   /** CSRC activation may arrive after its first PCM callback. Default: 600 ms. */
@@ -185,6 +187,7 @@ export class TeamsCsrcGmeetPipeline {
       // canonical display name. Unknown is safer than that false attribution.
       requireCanonicalDisplayName: true,
       onNamed: (trackId) => this.repaintTrack(trackId),
+      log: options.log && ((m) => options.log!(`[track-namer] ${m}`)),
     });
     this.manager = new GmeetCompatibleBuffer({
       ...options.buffer,

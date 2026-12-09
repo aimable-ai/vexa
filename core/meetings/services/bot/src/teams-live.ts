@@ -40,6 +40,7 @@ export class TeamsCsrcLiveTranscriber {
       selfName: opts.selfName,
       requireCanonicalDisplayName: true,
       onNamed: (trackId) => this.repaint(Number(trackId)),
+      log: opts.log && ((m) => opts.log!(` [track-namer] ${m}`)),
     });
     this.streams = new LiveSpeakerStreams(opts.streams, {
       language: opts.language,
