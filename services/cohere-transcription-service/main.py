@@ -9,6 +9,7 @@ import asyncio
 import logging
 import os
 import subprocess
+import zlib
 import threading
 import time
 from contextlib import contextmanager, nullcontext
@@ -112,6 +113,13 @@ def _scores(enc, row: int, prompt: list[int], texts: list[str]) -> list[float]:
     return out
 
 
+def looped(text: str) -> bool:
+    """A decode stuck repeating itself ("Hard. Hard. Hard. ..."), which this model does on long near-silent
+    chunks: text that compresses far better than speech does (Whisper's compression-ratio test)."""
+    raw = text.encode()
+    return len(raw) > 40 and len(raw) / len(zlib.compress(raw)) > 2.4
+
+
 def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: bool = False) -> dict:
     """Batch: beam search, names proposed by the boosted decode and sound-alike matching. Live (short windows the bot
     resubmits every ~2 s): faster decode, sound-alike proposals only. A swap on a word cut off at the window's end
@@ -138,8 +146,14 @@ def _transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: bo
                    for k, v in inp.items() if k != "audio_chunk_index"}
             enc = model.model.encoder(sub["input_features"], attention_mask=sub["attention_mask"], output_hidden_states=True)
             base = _texts(model.generate(**sub, num_beams=beams))
+        redo = [k for k, t in enumerate(base) if looped(t)]
+        if redo:  # decode again without repeated 4-grams: a silent chunk then comes out empty or short
+            with step():
+                for k, t in zip(redo, _texts(model.generate(**{n: v[redo] for n, v in sub.items()}, num_beams=beams, no_repeat_ngram_size=4))):
+                    base[k] = t
+            logger.info("%d looping chunk(s) decoded again", len(redo))
         boosted = [""] * len(base)
-        rows = [k for k, t in enumerate(base) if t]  # no name proposals on silent chunks
+        rows = [k for k, t in enumerate(base) if t and k not in redo]  # no name proposals on silent or looping chunks
         if rows and phrases and not live:
             with step():
                 ss = {k: v[rows] for k, v in sub.items()}
