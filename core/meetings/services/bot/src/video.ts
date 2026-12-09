@@ -33,6 +33,7 @@ export async function startVideoRecording(page: Page, inv: Invocation, log: (m: 
   const even = (n: number) => Math.max(2, Math.floor(n / 2) * 2);
   const ff = spawn('ffmpeg', ffmpegVideoArgs(process.env.DISPLAY || ':99', r.x, r.y, even(r.w), even(r.h)), { stdio: ['ignore', 'pipe', 'pipe'] });
   ff.stderr.on('data', (d: Buffer) => log(`video: ffmpeg: ${d.toString().trim()}`));
+  ff.on('error', (e) => log(`video: ffmpeg failed: ${String(e)}`));
   const exited = new Promise<void>((resolve) => ff.on('close', () => resolve()));
   log(`video: recording ${even(r.w)}x${even(r.h)} at ${r.x},${r.y}`);
 
@@ -41,21 +42,29 @@ export async function startVideoRecording(page: Page, inv: Invocation, log: (m: 
   let seq = 0;
   let queue: Promise<void> = Promise.resolve();
   ff.stdout.on('data', (d: Buffer) => { pending.push(d); });
+  // Parts must stay contiguous: a failed part's bytes go out again with the next flush, same seq.
   const flush = (isFinal: boolean): void => {
-    if (!pending.length && !isFinal) return;
-    const bytes = Buffer.concat(pending);
-    pending = [];
-    const s = seq++;
-    queue = queue
-      .then(() => svc.uploadChunk(url, inv.internalSecret ?? '', bytes, s, isFinal, 'mp4', 'video'))
-      .catch((e) => log(`video: chunk ${s} upload failed — continuing: ${String(e)}`));
+    queue = queue.then(async () => {
+      if (!pending.length && !isFinal) return;
+      const bytes = Buffer.concat(pending);
+      pending = [];
+      try {
+        await svc.uploadChunk(url, inv.internalSecret ?? '', bytes, seq, isFinal, 'mp4', 'video');
+        seq++;
+      } catch (e) {
+        pending.unshift(bytes);
+        log(`video: chunk ${seq} upload failed — retrying with the next one: ${String(e)}`);
+      }
+    });
   };
   const timer = setInterval(() => flush(false), FLUSH_MS);
 
   return async () => {
     clearInterval(timer);
     ff.kill('SIGINT');
-    await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 10_000))]);
+    const kill = setTimeout(() => ff.kill('SIGKILL'), 3_000);
+    await exited;
+    clearTimeout(kill);
     flush(true);
     await queue;
   };
