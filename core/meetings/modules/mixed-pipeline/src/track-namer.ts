@@ -827,8 +827,17 @@ export class TrackNamer {
     if (existing) {
       // A different name: release the eliminated one and bind the evidence. bind() announces the
       // new name so the host repaints the track's rows, and re-tests elimination for the freed name.
+      // Only while every other heard track is named — an eliminated track's own tile may never
+      // light, so lag bleed from an unnamed neighbour would face no competing evidence — and never
+      // under a later epoch that already carries this track's name.
       if (existing.name !== this.canonicalCase(lead.name) && existing.name !== lead.name) {
-        for (const [name, holder] of [...this.owner]) if (holder === trackId) this.owner.delete(name);
+        const othersNamed = this.order.every((t) => t === trackId || this.named.has(t));
+        const hasSuccessor = [...this.named.values()].some((n) => n.successorOf === trackId);
+        if (!othersNamed || hasSuccessor) {
+          this.log(`track ${trackId} evidence names "${lead.name}" but it was eliminated to "${existing.name}" — keeping it for now`);
+          return;
+        }
+        for (const [name, holder] of this.owner) if (holder === trackId) this.owner.delete(name);
         this.named.delete(trackId);
         this.bind(trackId, lead.name, 'evidence', share, ranked, atMs,
           `replaces elimination "${existing.name}"; ${Math.round(lead.supportMs)}ms over ${lead.episodes} episode(s), share ${share.toFixed(2)}`);
