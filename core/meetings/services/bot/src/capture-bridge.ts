@@ -45,6 +45,7 @@ import type { TelemetrySink } from './ports.js';
 import type { RemoteAudioActivityTap } from './aloneness.js';
 import type { SpeakerIds } from './speaker-ids.js';
 import { createTtsPlayback } from './tts-playback.js';
+import { startVideoRecording } from './video.js';
 
 /** Float32 PCM → base64 of its little-endian bytes — the EXACT codec wire payload, so a stored
  *  captured-signal.v1 frame round-trips through @vexa/capture-codec (encode→decode→same PCM). */
@@ -604,7 +605,8 @@ export async function launchBrowser(inv: Invocation): Promise<BrowserSession> {
   // getAuthenticatedBrowserArgs() is the minimal clean set remote-browser uses for signed-in
   // joins; getJoinBrowserArgs() adds the fake-device / autoplay flags the join lane needs. The
   // join args win on conflict (later wins in Chromium arg parsing).
-  const args = [...getAuthenticatedBrowserArgs(), ...getJoinBrowserArgs()];
+  // Fixed window at 0,0 so the meeting video (video.ts) grabs a ~1280x720 page area.
+  const args = [...getAuthenticatedBrowserArgs(), ...getJoinBrowserArgs(), '--window-position=0,0', '--window-size=1280,860'];
   // AIM-2918: Teams needs H.264 for the camera, which Playwright's Chromium lacks (Dockerfile).
   const executablePath = inv.platform === 'teams' ? '/opt/chrome-linux64/chrome' : undefined;
   const { context, page } = await launchPersistentBrowser({ dataDir, args, executablePath });
@@ -1274,12 +1276,20 @@ export async function startRecording(page: Page, inv: Invocation, recording: Bot
     }
   }, timesliceMs).catch((e) => { console.error(`[bot] recording bridge: page-side start failed: ${String(e)}`); });
 
+  const stopVideo = inv.captureModes?.includes('video')
+    ? await startVideoRecording(page, inv, (m) => console.log(`[bot] ${m}`))
+        .catch((e) => { console.error(`[bot] video: start failed: ${String(e)}`); return null; })
+    : null;
+
   // Stop fn: stop the recorder so it flushes the final (isFinal) chunk → master assembly.
   return async () => {
-    await page.evaluate(async () => {
-      const w = (globalThis as any) as Record<string, any>;
-      try { await w.__vexaRecordingTap?.stop?.(); } catch { /* best-effort */ }
-    }).catch(() => { /* page already gone */ });
+    await Promise.all([
+      page.evaluate(async () => {
+        const w = (globalThis as any) as Record<string, any>;
+        try { await w.__vexaRecordingTap?.stop?.(); } catch { /* best-effort */ }
+      }).catch(() => { /* page already gone */ }),
+      stopVideo?.(),
+    ]);
   };
 }
 

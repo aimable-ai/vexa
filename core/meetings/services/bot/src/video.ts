@@ -1,0 +1,62 @@
+/**
+ * Meeting video: ffmpeg grabs the meeting page area of the Xvfb display as fragmented H.264 MP4
+ * on stdout; the bytes are uploaded every few seconds as recording.v1 chunks with media_type
+ * "video", so meeting-api's byte-concat master is one playable MP4 and a crash keeps every part.
+ */
+import { spawn } from 'child_process';
+import type { Page } from '@vexa/remote-browser';
+import { RecordingService } from '@vexa/recording';
+import type { Invocation } from './config.js';
+
+const FLUSH_MS = 15_000;
+
+export function ffmpegVideoArgs(display: string, x: number, y: number, w: number, h: number): string[] {
+  return [
+    '-nostdin', '-loglevel', 'error',
+    '-f', 'x11grab', '-draw_mouse', '0', '-framerate', '30',
+    '-video_size', `${w}x${h}`, '-grab_x', String(x), '-grab_y', String(y), '-i', display,
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-maxrate', '1500k', '-bufsize', '3000k',
+    '-g', '120', '-pix_fmt', 'yuv420p', '-threads', '1', '-an',
+    '-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1',
+  ];
+}
+
+export async function startVideoRecording(page: Page, inv: Invocation, log: (m: string) => void): Promise<() => Promise<void>> {
+  const url = inv.recordingUploadUrl;
+  if (!url) return async () => {};
+  // The page area on screen (the window sits at 0,0; browser UI is above the page). x264 needs even sizes.
+  const r = await page.evaluate(() => ({
+    x: window.screenX + (window.outerWidth - window.innerWidth),
+    y: window.screenY + (window.outerHeight - window.innerHeight),
+    w: window.innerWidth, h: window.innerHeight,
+  }));
+  const even = (n: number) => Math.max(2, Math.floor(n / 2) * 2);
+  const ff = spawn('ffmpeg', ffmpegVideoArgs(process.env.DISPLAY || ':99', r.x, r.y, even(r.w), even(r.h)), { stdio: ['ignore', 'pipe', 'pipe'] });
+  ff.stderr.on('data', (d: Buffer) => log(`video: ffmpeg: ${d.toString().trim()}`));
+  const exited = new Promise<void>((resolve) => ff.on('close', () => resolve()));
+  log(`video: recording ${even(r.w)}x${even(r.h)} at ${r.x},${r.y}`);
+
+  const svc = new RecordingService(inv.meeting_id ?? 0, inv.connectionId ?? '');
+  let pending: Buffer[] = [];
+  let seq = 0;
+  let queue: Promise<void> = Promise.resolve();
+  ff.stdout.on('data', (d: Buffer) => { pending.push(d); });
+  const flush = (isFinal: boolean): void => {
+    if (!pending.length && !isFinal) return;
+    const bytes = Buffer.concat(pending);
+    pending = [];
+    const s = seq++;
+    queue = queue
+      .then(() => svc.uploadChunk(url, inv.internalSecret ?? '', bytes, s, isFinal, 'mp4', 'video'))
+      .catch((e) => log(`video: chunk ${s} upload failed — continuing: ${String(e)}`));
+  };
+  const timer = setInterval(() => flush(false), FLUSH_MS);
+
+  return async () => {
+    clearInterval(timer);
+    ff.kill('SIGINT');
+    await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 10_000))]);
+    flush(true);
+    await queue;
+  };
+}
