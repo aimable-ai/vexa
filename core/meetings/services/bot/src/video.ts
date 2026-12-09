@@ -25,11 +25,10 @@ export async function startVideoRecording(page: Page, inv: Invocation, log: (m: 
   const url = inv.recordingUploadUrl;
   if (!url) return async () => {};
   // The page area on screen (the window sits at 0,0; browser UI is above the page). x264 needs even sizes.
-  const r = await page.evaluate(() => ({
-    x: window.screenX + (window.outerWidth - window.innerWidth),
-    y: window.screenY + (window.outerHeight - window.innerHeight),
-    w: window.innerWidth, h: window.innerHeight,
-  }));
+  const r = await page.evaluate(() => {
+    const w = globalThis as any;
+    return { x: w.screenX + w.outerWidth - w.innerWidth, y: w.screenY + w.outerHeight - w.innerHeight, w: w.innerWidth, h: w.innerHeight };
+  });
   const even = (n: number) => Math.max(2, Math.floor(n / 2) * 2);
   const ff = spawn('ffmpeg', ffmpegVideoArgs(process.env.DISPLAY || ':99', r.x, r.y, even(r.w), even(r.h)), { stdio: ['ignore', 'pipe', 'pipe'] });
   ff.stderr.on('data', (d: Buffer) => log(`video: ffmpeg: ${d.toString().trim()}`));
