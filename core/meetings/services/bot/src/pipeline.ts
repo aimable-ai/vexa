@@ -554,11 +554,13 @@ export function createTranscribe(inv: Invocation, participantNames?: () => strin
   // Whisper has ONE prompt slot and keeps its END: the vocabulary bias leads, participant names
   // follow, the lane's continuity context comes last.
   const bias = inv.initialPrompt?.trim() || undefined;
+  const cohere = inv.transcriptionModel === 'cohere-live';
   return async (pcm, prompt) => {
     const hint = [bias, participantHint(participantNames?.() ?? [])].filter(Boolean).join(', ') || undefined;
+    // Cohere takes no prompt (so it cannot echo one): it gets the hint words to check names against the audio
+    if (cohere) return client.transcribe(pcm, language, undefined, hint);
     const full = [hint, prompt].filter(Boolean).join(' ') || undefined;
-    // Cohere takes no prompt: it gets the hint words to check names against the audio
-    const result = await client.transcribe(pcm, language, full, inv.transcriptionModel === 'cohere-live' ? hint : undefined);
+    const result = await client.transcribe(pcm, language, full);
     if (!isPromptEcho(result.text, full, hint)) return result;
     console.log(`[bot] stt: dropped prompt echo "${result.text.trim().slice(0, 80)}"`);
     return { ...result, text: '', segments: [] };

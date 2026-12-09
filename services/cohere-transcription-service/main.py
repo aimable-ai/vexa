@@ -41,6 +41,7 @@ model = AutoModelForSpeechSeq2Seq.from_pretrained(MODEL_ID, revision=MODEL_REVIS
 tok = proc.tokenizer
 LIVE_MODEL = "cohere-live"  # the bot's `model` for live windows
 gpu = threading.Lock()
+recordings = threading.Lock()  # one post-meeting recording at a time (live windows still go first)
 waiting = threading.Condition()
 live_waiting = 0
 
@@ -114,7 +115,8 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
     if live:
         with gpu_turn(True):
             return _transcribe(audio, hotwords, language, True, nullcontext)
-    return _transcribe(audio, hotwords, language, False, lambda: gpu_turn(False))
+    with recordings:
+        return _transcribe(audio, hotwords, language, False, lambda: gpu_turn(False))
 
 
 @torch.inference_mode()
