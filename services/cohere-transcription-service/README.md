@@ -24,5 +24,6 @@ The model (about 4 GB) downloads into `./models` on first start. Set the platfor
 |---|---|---|
 | `NAME_BONUS` | 8 | Higher finds more names but invents more (15 doubled the false names on our test meetings) |
 | `DEFAULT_LANGUAGE` | empty | Used when a request names no language. Empty: Cohere detects it, which is unreliable on windows under 4 s, so set it (e.g. `nl`) when the bot sends none |
+| `GPU_MEMORY_GB` | 7 | Hard cap on this service's GPU memory, so it cannot starve the PII service or Whisper on a shared GPU |
 | `CHUNKS_PER_BATCH` | 4 | Chunks decoded together; lower it if the GPU runs out of memory |
 | `MODEL_REVISION` | `48365bd` | Pinned model revision |

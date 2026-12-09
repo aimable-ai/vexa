@@ -35,6 +35,11 @@ LIVE_BEAMS = int(os.getenv("LIVE_BEAMS", "1"))
 NAME_BONUS = float(os.getenv("NAME_BONUS", "8"))  # 15 doubled the false names on our test meetings
 SAMPLE_RATE = 16000
 DEVICE = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+# The GPU is shared with the PII service and the Whisper workers: past this cap a request fails here instead of
+# starving them (peak measured ~5.7 GB with 4 chunks per batch).
+GPU_MEMORY_GB = float(os.getenv("GPU_MEMORY_GB", "7"))
+if DEVICE == "cuda":
+    torch.cuda.set_per_process_memory_fraction(min(1.0, GPU_MEMORY_GB * 2**30 / torch.cuda.get_device_properties(0).total_memory))
 
 proc = AutoProcessor.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
 model = AutoModelForSpeechSeq2Seq.from_pretrained(MODEL_ID, revision=MODEL_REVISION, dtype=torch.bfloat16).to(DEVICE).eval()

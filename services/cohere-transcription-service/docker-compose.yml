@@ -10,6 +10,7 @@ services:
       - NAME_BONUS=${NAME_BONUS:-8}
       - CHUNKS_PER_BATCH=${CHUNKS_PER_BATCH:-4}
       - DEFAULT_LANGUAGE=${DEFAULT_LANGUAGE:-}
+      - GPU_MEMORY_GB=${GPU_MEMORY_GB:-7}
     volumes:
       - ./models:/models
     ports:
