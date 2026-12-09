@@ -98,10 +98,11 @@ const RETENTION_MS = 120_000;
 /** How many separate scans a roster name must appear in before elimination may use it. A name that
  *  flickered once through a rotting selector is not a participant. */
 export const TRACK_NAME_ROSTER_SIGHTINGS = envNumber('VEXA_TRACK_NAME_ROSTER_SIGHTINGS', 2);
-/** How long the roster must have shown NO NEW NAME before an elimination may be drawn from it.
- *  Elimination is a last resort and must be taken LATE: a roster fills one name at a time, so it
- *  passes through states that look decidable and are not. */
-export const TRACK_NAME_ROSTER_SETTLE_MS = envNumber('VEXA_TRACK_NAME_ROSTER_SETTLE_MS', 5000);
+/** How long the roster must have shown NO NEW NAME, and the unnamed track been audible, before an
+ *  elimination may be drawn from it. Elimination is a last resort and must be taken LATE: a roster
+ *  fills one name at a time, so it passes through states that look decidable and are not. Two Teams
+ *  roster scans (one every 5 s): a newcomer's audio can arrive a full scan before their name does. */
+export const TRACK_NAME_ROSTER_SETTLE_MS = envNumber('VEXA_TRACK_NAME_ROSTER_SETTLE_MS', 10_000);
 
 /**
  * Names that must never become a speaker, checked HERE as well as at the platform guard.
@@ -964,8 +965,8 @@ export class TrackNamer {
     // there is a race, not an argument — on the real m30 tape it produced the RIGHT answer for
     // entirely the WRONG reason, which is how it stayed invisible.
     // Quiet SINCE THE TRACK WAS HEARD, not only since the last roster change: a newcomer's audio
-    // reaches us before their roster entry does (one scan, up to 5 s), so a roster that was quiet
-    // before they joined says nothing about whether their own name is in it yet.
+    // reaches us before their roster entry does, so a roster that was quiet before they joined says
+    // nothing about whether their own name is in it yet.
     const quietSince = Math.max(this.rosterChangedAt, this.trackFirstSeen.get(unnamed[0]) ?? -Infinity);
     if (Math.max(atMs, this.newest) - quietSince < this.rosterSettleMs) return;
     const unclaimed = [...this.roster.keys()]

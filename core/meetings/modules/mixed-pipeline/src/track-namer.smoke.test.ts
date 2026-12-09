@@ -10,7 +10,7 @@
  *
  * Run: npx tsx src/track-namer.smoke.test.ts
  */
-import { normalizeNameForIdentity, TrackNamer, speakerLabel } from './track-namer.js';
+import { normalizeNameForIdentity, TrackNamer, speakerLabel, TRACK_NAME_ROSTER_SETTLE_MS } from './track-namer.js';
 
 let failed = 0;
 const check = (name: string, cond: boolean, detail?: string): void => {
@@ -553,60 +553,63 @@ check('identity suffix normalization keeps its existing semantics without a back
 
 // ── A NEWCOMER'S AUDIO ARRIVES BEFORE THEIR ROSTER ENTRY (vexa-test tape e82e5612) ──────────────
 // Muted host alone in a long-quiet roster; a guest is admitted and speaks at once. Their CSRC is
-// audible at 103.168 s and first published at ~105.6 s, but the roster (scanned every 5 s) shows
-// their name only at 105.857 s. Elimination must not pair the guest's track with the host's name
-// in that gap. Replayed in time order with the production settle delay, as the live lane feeds it.
+// audible at 103.168 s and first published at ~105.1 s, but the roster (scanned every 5 s) shows
+// their name only at 105.857 s — or, in the worst case, a full scan later.
 {
-  type Ev = [number, (n: TrackNamer) => void];
-  const replay = (n: TrackNamer, evs: Ev[], until: number): void => {
-    const queue = [...evs].sort((x, y) => x[0] - y[0]);
-    for (let frame = 100_000; frame <= until; frame += 100) {
-      while (queue.length && queue[0][0] <= frame) queue.shift()![1](n);
-      n.tick(frame);
-    }
+  const quietRoster = (n: TrackNamer): void => {
+    n.recordRosterName('Hanna Host', 30_856); n.recordRosterName('Hanna Host', 35_856);
+    n.recordRosterCoverage(1, 1, 35_856);
   };
-  const scans = (names: (t: number) => string[]): Ev[] => {
-    const out: Ev[] = [];
-    for (let t = 30_856; t <= 115_857; t += 5000) {
-      const at = t;
-      out.push([at, (n) => { const l = names(at); for (const nm of l) n.recordRosterName(nm, at); n.recordRosterCoverage(l.length, l.length, at); }]);
-    }
-    return out;
+  const guestInRoster = (n: TrackNamer, t: number): void => {
+    n.recordRosterName('Hanna Host', t); n.recordRosterName('Gijs Guest', t);
+    n.recordRosterCoverage(2, 2, t);
   };
-  // The guest talks in spurts, as the CSRC activity does around breaths.
-  const spurts: Ev[] = [];
-  for (const s of [103_168, 105_468, 107_768, 110_068]) {
-    spurts.push([s, (n) => n.setTrackActive('627', true, s)]);
-    spurts.push([s + 2000, (n) => n.setTrackActive('627', false, s + 2000)]);
-  }
-  const hints: Ev[] = [];
-  for (let t = 104_076; t <= 112_000; t += 1000) { const at = t; hints.push([at, (n) => n.recordHint('Gijs Guest', at)]); }
-  // What the track publishes under at its first segment, one entry per replay.
-  const atFirstSegment: Array<string | null> = [];
-  const firstSegment = (): Ev => [105_600, (n) => { n.labelFor('627'); atFirstSegment.push(n.nameFor('627')); }];
+  const S = TRACK_NAME_ROSTER_SETTLE_MS;
 
+  // The tape: the guest speaks in two spurts while their tile lights.
   const announced: Array<[string, string]> = [];
-  const n = new TrackNamer({ settleMs: 3000, minEpisodeMs: 600, corroborations: 2, rosterSettleMs: 5000,
-    rosterSightings: 2, onNamed: (t, nm) => announced.push([t, nm]) });
-  // The host (muted, never heard) is alone until the 105.857 scan.
-  replay(n, [...scans((t) => (t < 105_857 ? ['Hanna Host'] : ['Hanna Host', 'Gijs Guest'])), ...spurts, ...hints, firstSegment()], 118_000);
-  check('a track heard 2.4 s ago is not eliminated against a roster that has not caught up',
-    atFirstSegment[0] === null, String(atFirstSegment[0]));
+  const n = namer({ rosterSightings: 2, rosterSettleMs: S, onNamed: (t, nm) => announced.push([t, nm]) });
+  quietRoster(n);
+  n.setTrackActive('627', true, 103_168);
+  n.recordHint('Gijs Guest', 104_076); n.recordHint('Gijs Guest', 105_076);
+  n.labelFor('627');                                    // first published segment
+  check('a track heard 2 s ago is not eliminated against a roster that has not caught up',
+    n.nameFor('627') === null, JSON.stringify(n.stats().how));
+  n.setTrackActive('627', false, 105_168);
+  n.setTrackActive('627', true, 105_468);
+  guestInRoster(n, 105_857);
+  n.recordHint('Gijs Guest', 106_076); n.recordHint('Gijs Guest', 107_076);
+  n.setTrackActive('627', false, 107_468);
+  guestInRoster(n, 110_857);
+  n.tick(111_000);
   check('the guest is named from evidence, not by elimination',
     n.nameFor('627') === 'Gijs Guest' && n.naming('627')?.source === 'evidence', JSON.stringify(n.stats().how));
   check('the host\'s name was never announced for the guest\'s track',
     !announced.some(([t, nm]) => t === '627' && nm === 'Hanna Host'), JSON.stringify(announced));
 
-  // Delayed, not disabled: the host alone in the room and speaking, with no tile evidence, is still
-  // named by elimination once the roster has stayed quiet for the settle period after the track was
-  // first heard.
-  const m = new TrackNamer({ settleMs: 3000, minEpisodeMs: 600, corroborations: 2, rosterSettleMs: 5000, rosterSightings: 2 });
-  replay(m, [...scans(() => ['Hanna Host']), ...spurts, firstSegment()], 108_000);
-  check('elimination waits for the settle period after the track was first heard',
-    atFirstSegment[1] === null && m.nameFor('627') === null, `${String(atFirstSegment[1])} · ${JSON.stringify(m.stats().how)}`);
-  replay(m, [], 108_300);
+  // Worst case: no tile evidence, and the guest's name lands just over one scan after their audio.
+  const w = namer({ rosterSightings: 2, rosterSettleMs: S });
+  quietRoster(w);
+  w.setTrackActive('627', true, 103_168);
+  w.labelFor('627');
+  w.tick(108_500);
+  check('one full roster scan after first audio is still too early to eliminate',
+    w.nameFor('627') === null, JSON.stringify(w.stats().how));
+  guestInRoster(w, 108_600); guestInRoster(w, 113_600);
+  w.tick(130_000);
+  check('once the guest is in the roster, two names are free and nothing is guessed',
+    w.nameFor('627') === null, JSON.stringify(w.stats().how));
+
+  // Delayed, not disabled: the host alone and speaking is still named by elimination.
+  const h = namer({ rosterSightings: 2, rosterSettleMs: S });
+  quietRoster(h);
+  h.setTrackActive('627', true, 103_168);
+  h.labelFor('627');
+  h.tick(103_168 + S - 100);
+  check('elimination waits the settle period after the track was first heard', h.nameFor('627') === null);
+  h.tick(103_168 + S);
   check('…and then still names the only unnamed track',
-    m.nameFor('627') === 'Hanna Host' && m.naming('627')?.source === 'elimination', JSON.stringify(m.stats().how));
+    h.nameFor('627') === 'Hanna Host' && h.naming('627')?.source === 'elimination', JSON.stringify(h.stats().how));
 }
 
 // ── Teams' canonical-identity floor ─────────────────────────────────────────────────────────────
