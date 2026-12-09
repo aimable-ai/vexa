@@ -334,7 +334,7 @@ export class RecordingService {
             if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
               // 200 {"status":"pending"}: the session is not known yet and the bytes were NOT stored.
               if (/"status"\s*:\s*"pending"/.test(responseData)) {
-                reject(new Error(`Upload not stored (session pending): chunk ${chunkSeq}`));
+                reject(new Error("Upload not stored: session pending"));
                 return;
               }
               logJSON({

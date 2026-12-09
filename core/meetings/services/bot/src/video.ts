@@ -65,11 +65,7 @@ export async function startVideoRecording(page: Page, inv: Invocation, log: (m: 
     const kill = setTimeout(() => ff.kill('SIGKILL'), 3_000);
     await exited;
     clearTimeout(kill);
-    // The last part carries is_final; a failed attempt leaves its bytes in `pending`, so try again.
-    for (let attempt = 0; attempt < 3; attempt++) {
-      flush(true);
-      await queue;
-      if (!pending.length) break;
-    }
+    flush(true);
+    await queue;
   };
 }
