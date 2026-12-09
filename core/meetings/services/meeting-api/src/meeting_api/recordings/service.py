@@ -118,13 +118,27 @@ async def upload_chunk(
             ex,
             recording_id=rid, meeting_id=meeting_id, user_id=owner or 0,
             session_uid=session_uid, media_type=media_type, media_format=media_format,
-            storage_path=key, file_size=len(data), chunk_seq=chunk_seq, is_final=is_final,
+            storage_path=chunk_storage_key(
+                user_id=owner or 0, recording_id=rid, session_uid=session_uid,
+                media_type=media_type, media_format=media_format, chunk_seq=chunk_seq,
+            ),
+            file_size=len(data), chunk_seq=chunk_seq, is_final=is_final,
             duration_seconds=duration_seconds, sample_rate=sample_rate,
         )
         others = [r for r in recs if r.get("id") != rid]
         return others + [payload], (payload, transitioned_)
 
     rec_payload, transitioned = await repo.mutate_recordings(meeting_id, _fold)
+    if rec_payload["id"] != recording_id:
+        # A concurrent first chunk of another media type created the recording: move this chunk
+        # under that recording's prefix, where the master is assembled from.
+        stray = key
+        key = chunk_storage_key(
+            user_id=owner or 0, recording_id=rec_payload["id"], session_uid=session_uid,
+            media_type=media_type, media_format=media_format, chunk_seq=chunk_seq,
+        )
+        await storage.upload(key, data, content_type=_content_type(media_format))
+        await storage.delete(stray)
     recording_id = rec_payload["id"]
 
     media_file = next((mf for mf in rec_payload["media_files"] if mf["type"] == media_type), {})
