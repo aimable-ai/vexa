@@ -611,6 +611,28 @@ check('identity suffix normalization keeps its existing semantics without a back
   check('…and then still names the only unnamed track',
     h.nameFor('627') === 'Hanna Host' && h.naming('627')?.source === 'elimination', JSON.stringify(h.stats().how));
 }
+{
+  // Evidence outranks an elimination: when the track's own tile evidence later names someone else,
+  // the eliminated name is replaced and announced, so the host repaints what the track published.
+  const announced: Array<[string, string]> = [];
+  const n = namer({ rosterSightings: 2, onNamed: (t, nm) => announced.push([t, nm]) });
+  n.recordRosterName('Hanna Host', 0); n.recordRosterName('Hanna Host', 100);
+  n.recordRosterCoverage(1, 1, 100);
+  n.noteHeard('627');
+  n.tick(6000);
+  check('the track is first eliminated to the only roster name',
+    n.nameFor('627') === 'Hanna Host' && n.naming('627')?.source === 'elimination', JSON.stringify(n.stats().how));
+  for (const t0 of [10_000, 30_000]) {
+    n.setTrackActive('627', true, t0);
+    for (let t = t0; t < t0 + 4000; t += 1000) n.recordHint('Gijs Guest', t + 1000);
+    n.setTrackActive('627', false, t0 + 4000);
+  }
+  n.tick(60_000);
+  check('corroborated evidence for another name replaces the elimination',
+    n.nameFor('627') === 'Gijs Guest' && n.naming('627')?.source === 'evidence', JSON.stringify(n.stats().how));
+  check('the replacement is announced for the repaint',
+    announced.length === 2 && announced[1][0] === '627' && announced[1][1] === 'Gijs Guest', JSON.stringify(announced));
+}
 
 // ── Teams' canonical-identity floor ─────────────────────────────────────────────────────────────
 {

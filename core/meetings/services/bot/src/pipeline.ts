@@ -339,6 +339,7 @@ function createTeamsBotPipeline(
       } catch { /* diagnostics never break the transcript lane */ }
     },
     onError: reportError,
+    log: (m) => console.log(`[bot] pipeline(teams-csrc) ${m}`),
   });
 
   return {

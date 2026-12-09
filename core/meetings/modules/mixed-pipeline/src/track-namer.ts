@@ -778,11 +778,10 @@ export class TrackNamer {
   /** Can this track's leading candidate be believed yet? */
   private evaluate(trackId: string, atMs: number): void {
     const existing = this.named.get(trackId);
-    // A track named by ELIMINATION may still be re-examined, for one purpose only: to upgrade the
-    // record when direct evidence arrives for the same name. Elimination can beat the evidence path
-    // to the punch — on the m36 tape a track was labelled [elimination] while holding 46.9 s of its
-    // own unambiguous DOM evidence, so the audit trail understated its own confidence and read as
-    // the weaker claim. The NAME never changes here; only the account of how it was reached.
+    // A track named by ELIMINATION is still re-examined: direct evidence is the stronger claim.
+    // Evidence for the same name upgrades the record — on the m36 tape a track was labelled
+    // [elimination] while holding 46.9 s of its own unambiguous DOM evidence. Evidence for a
+    // DIFFERENT name replaces it: elimination only argued that nobody else could be this track.
     if (existing && existing.source === 'evidence') return;
     const byName = this.evidence.get(trackId);
     if (!byName) return;
@@ -826,11 +825,13 @@ export class TrackNamer {
     for (const [, m] of this.evidence) { const e = m.get(lead.name); if (e) nameTotal += e.supportMs; }
     if (nameTotal > 0 && lead.supportMs / nameTotal < this.minOwnerShare) return;
     if (existing) {
-      // Same name, better provenance: upgrade in place. A DIFFERENT name is never accepted — an
-      // elimination that has already been published is not overturned by later evidence, it is a
-      // contradiction worth seeing rather than silently resolving.
+      // A different name: release the eliminated one and bind the evidence. bind() announces the
+      // new name so the host repaints the track's rows, and re-tests elimination for the freed name.
       if (existing.name !== this.canonicalCase(lead.name) && existing.name !== lead.name) {
-        this.log(`track ${trackId} evidence names "${lead.name}" but it was already eliminated to "${existing.name}" — keeping the published name`);
+        for (const [name, holder] of [...this.owner]) if (holder === trackId) this.owner.delete(name);
+        this.named.delete(trackId);
+        this.bind(trackId, lead.name, 'evidence', share, ranked, atMs,
+          `replaces elimination "${existing.name}"; ${Math.round(lead.supportMs)}ms over ${lead.episodes} episode(s), share ${share.toFixed(2)}`);
         return;
       }
       existing.source = 'evidence';
