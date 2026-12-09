@@ -557,7 +557,8 @@ export function createTranscribe(inv: Invocation, participantNames?: () => strin
   return async (pcm, prompt) => {
     const hint = [bias, participantHint(participantNames?.() ?? [])].filter(Boolean).join(', ') || undefined;
     const full = [hint, prompt].filter(Boolean).join(' ') || undefined;
-    const result = await client.transcribe(pcm, language, full);
+    // Cohere takes no prompt: it gets the hint words to check names against the audio
+    const result = await client.transcribe(pcm, language, full, inv.transcriptionModel === 'cohere-live' ? hint : undefined);
     if (!isPromptEcho(result.text, full, hint)) return result;
     console.log(`[bot] stt: dropped prompt echo "${result.text.trim().slice(0, 80)}"`);
     return { ...result, text: '', segments: [] };

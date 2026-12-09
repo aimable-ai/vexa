@@ -9,6 +9,7 @@ services:
       - HF_HOME=/models
       - NAME_BONUS=${NAME_BONUS:-8}
       - CHUNKS_PER_BATCH=${CHUNKS_PER_BATCH:-4}
+      - DEFAULT_LANGUAGE=${DEFAULT_LANGUAGE:-}
     volumes:
       - ./models:/models
     ports:

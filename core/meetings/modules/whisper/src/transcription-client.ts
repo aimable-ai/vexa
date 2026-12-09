@@ -137,12 +137,12 @@ export class TranscriptionClient {
    * Converts to WAV, POSTs to transcription-service, returns parsed result.
    * Retries on transient failures (503, network errors).
    */
-  async transcribe(audioData: Float32Array, language?: string, prompt?: string): Promise<TranscriptionResult> {
+  async transcribe(audioData: Float32Array, language?: string, prompt?: string, hotwords?: string): Promise<TranscriptionResult> {
     const wavBuffer = this.float32ToWav(audioData);
 
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       try {
-        const result = await this.sendRequest(wavBuffer, language, prompt);
+        const result = await this.sendRequest(wavBuffer, language, prompt, hotwords);
         return result;
       } catch (err: any) {
         // Normalize anything non-HTTP (abort/network) into a typed fault too, so the
@@ -172,7 +172,7 @@ export class TranscriptionClient {
   /**
    * Send the WAV buffer to the transcription-service as multipart form data.
    */
-  private async sendRequest(wavBuffer: Buffer, language?: string, prompt?: string): Promise<TranscriptionResult> {
+  private async sendRequest(wavBuffer: Buffer, language?: string, prompt?: string, hotwords?: string): Promise<TranscriptionResult> {
     // Build multipart form data manually (no external dependency needed)
     const boundary = `----FormBoundary${Date.now().toString(36)}`;
 
@@ -241,6 +241,15 @@ export class TranscriptionClient {
         `--${boundary}\r\n` +
         `Content-Disposition: form-data; name="prompt"\r\n\r\n` +
         `${prompt}\r\n`
+      ));
+    }
+
+    // Hint words for backends that check names against the audio (Cohere); Whisper gets them in the prompt
+    if (hotwords) {
+      parts.push(Buffer.from(
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="hotwords"\r\n\r\n` +
+        `${hotwords}\r\n`
       ));
     }
 

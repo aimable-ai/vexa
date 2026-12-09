@@ -10,6 +10,8 @@ Cohere takes no hint words, so names are fixed per 35 s chunk:
 
 Word times come from Cohere's alignment heads on the final text.
 
+**Live captions:** the meeting bot sends short windows with `model=cohere-live` and the meeting's hint words as `hotwords`. Live windows use a faster decode (`LIVE_BEAMS`, default 1) and sound-alike proposals only, and go before post-meeting recordings: a recording waits between its batches of chunks while a live window is waiting.
+
 ## Run
 
 ```bash
@@ -21,6 +23,6 @@ The model (about 4 GB) downloads into `./models` on first start. Set the platfor
 | Env | Default | |
 |---|---|---|
 | `NAME_BONUS` | 8 | Higher finds more names but invents more (15 doubled the false names on our test meetings) |
-| `DEFAULT_LANGUAGE` | empty | Empty: Cohere detects the language per chunk |
+| `DEFAULT_LANGUAGE` | empty | Used when a request names no language. Empty: Cohere detects it, which is unreliable on windows under 4 s, so set it (e.g. `nl`) when the bot sends none |
 | `CHUNKS_PER_BATCH` | 4 | Chunks decoded together; lower it if the GPU runs out of memory |
 | `MODEL_REVISION` | `48365bd` | Pinned model revision |

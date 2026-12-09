@@ -9,7 +9,9 @@ import asyncio
 import logging
 import os
 import subprocess
+import threading
 import time
+from contextlib import contextmanager, nullcontext
 
 import numpy as np
 import torch
@@ -37,7 +39,31 @@ DEVICE = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is
 proc = AutoProcessor.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
 model = AutoModelForSpeechSeq2Seq.from_pretrained(MODEL_ID, revision=MODEL_REVISION, dtype=torch.bfloat16).to(DEVICE).eval()
 tok = proc.tokenizer
-lock = asyncio.Lock()  # one recording at a time on the GPU
+LIVE_MODEL = "cohere-live"  # the bot's `model` for live windows
+gpu = threading.Lock()
+waiting = threading.Condition()
+live_waiting = 0
+
+
+@contextmanager
+def gpu_turn(live: bool):
+    """One user of the GPU at a time. Live windows go first: a recording waits before each GPU step while any live
+    window is waiting."""
+    global live_waiting
+    with waiting:
+        if live:
+            live_waiting += 1
+        else:
+            waiting.wait_for(lambda: live_waiting == 0)
+    gpu.acquire()
+    if live:
+        with waiting:
+            live_waiting -= 1
+            waiting.notify_all()
+    try:
+        yield
+    finally:
+        gpu.release()
 app = FastAPI(title="Cohere transcription service", docs_url=None, redoc_url=None)
 
 
@@ -80,11 +106,19 @@ def _scores(enc, row: int, prompt: list[int], texts: list[str]) -> list[float]:
     return out
 
 
-@torch.inference_mode()
-def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: bool = False, closing: bool = True) -> dict:
+def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: bool = False) -> dict:
     """Batch: beam search, names proposed by the boosted decode and sound-alike matching. Live (short windows the bot
-    resubmits every ~2 s): faster decode, sound-alike proposals only, and while the turn is open (`closing` false) the
-    last two words are left alone, as they may be cut mid-word."""
+    resubmits every ~2 s): faster decode, sound-alike proposals only. A swap on a word cut off at the window's end
+    does not reach the live transcript: the bot only confirms words two consecutive windows agree on.
+    A live window keeps the GPU for its whole (short) run; a recording gives way between its GPU steps."""
+    if live:
+        with gpu_turn(True):
+            return _transcribe(audio, hotwords, language, True, nullcontext)
+    return _transcribe(audio, hotwords, language, False, lambda: gpu_turn(False))
+
+
+@torch.inference_mode()
+def _transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: bool, step) -> dict:
     beams = LIVE_BEAMS if live else BEAMS
     phrases, _ = names.hint_terms(hotwords)
     inp = proc.apply_transcription_request(audio, language=language)
@@ -92,32 +126,33 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
     hop = proc.feature_extractor.hop_length / proc.feature_extractor.sampling_rate
     texts, words, swaps, offset = [], [], 0, 0.0
     for b in range(0, n_chunks, CHUNKS_PER_BATCH):
-        sub = {k: (v[b:b + CHUNKS_PER_BATCH].to(DEVICE, dtype=model.dtype) if torch.is_floating_point(v) else v[b:b + CHUNKS_PER_BATCH].to(DEVICE))
-               for k, v in inp.items() if k != "audio_chunk_index"}
-        enc = model.model.encoder(sub["input_features"], attention_mask=sub["attention_mask"], output_hidden_states=True)
-        base = _texts(model.generate(**sub, num_beams=beams))
+        with step():
+            sub = {k: (v[b:b + CHUNKS_PER_BATCH].to(DEVICE, dtype=model.dtype) if torch.is_floating_point(v) else v[b:b + CHUNKS_PER_BATCH].to(DEVICE))
+                   for k, v in inp.items() if k != "audio_chunk_index"}
+            enc = model.model.encoder(sub["input_features"], attention_mask=sub["attention_mask"], output_hidden_states=True)
+            base = _texts(model.generate(**sub, num_beams=beams))
         boosted = [""] * len(base)
         rows = [k for k, t in enumerate(base) if t]  # no name proposals on silent chunks
         if rows and phrases and not live:
-            ss = {k: v[rows] for k, v in sub.items()}
-            lp = NameBoost(tok, phrases, ss["decoder_input_ids"].shape[1], BOOST_ALPHA, DEVICE)
-            for k, t in zip(rows, _texts(model.generate(**ss, num_beams=beams, logits_processor=LogitsProcessorList([lp])))):
-                boosted[k] = t
+            with step():
+                ss = {k: v[rows] for k, v in sub.items()}
+                lp = NameBoost(tok, phrases, ss["decoder_input_ids"].shape[1], BOOST_ALPHA, DEVICE)
+                for k, t in zip(rows, _texts(model.generate(**ss, num_beams=beams, logits_processor=LogitsProcessorList([lp])))):
+                    boosted[k] = t
         final = []
         for k, text in enumerate(base):
             cands = names.candidates(text, boosted[k], hotwords or "")
-            if not closing and b + k == n_chunks - 1:
-                last = len(text.split()) - 2
-                cands = [c for c in cands if all(j <= last for _, j, _ in c)]
             if cands:
                 split = text.split()
-                sc = _scores(enc, k, sub["decoder_input_ids"][k].tolist(), [text] + [names.apply(split, c) for c in cands])
+                with step():
+                    sc = _scores(enc, k, sub["decoder_input_ids"][k].tolist(), [text] + [names.apply(split, c) for c in cands])
                 text, log = names.choose(text, cands, sc[0], sc[1:], NAME_BONUS)
                 swaps += len(log)
             final.append(text)
         # word times for this batch now (one audio of its chunks), so the alignment scores never pile up
-        al = model.get_alignment_logits(enc, sub["input_features"], sub["attention_mask"])
-        ts = proc.align_word_timestamps(final, al, sub["attention_mask"], language=language, audio_chunk_index=[(0, k) for k in range(len(final))])[0]
+        with step():
+            al = model.get_alignment_logits(enc, sub["input_features"], sub["attention_mask"])
+            ts = proc.align_word_timestamps(final, al, sub["attention_mask"], language=language, audio_chunk_index=[(0, k) for k in range(len(final))])[0]
         words += [{"word": " " + w["text"], "start": round(offset + w["timestamp"][0], 2), "end": round(offset + w["timestamp"][1], 2)}
                   for w in ts["chunks"]]
         offset += float(sub["attention_mask"].sum()) * hop
@@ -146,14 +181,13 @@ async def health():
 
 @app.post("/v1/audio/transcriptions", dependencies=[Depends(check_token)])
 async def transcriptions(file: UploadFile = File(...), hotwords: str | None = Form(None), language: str | None = Form(None),
-                         mode: str = Form("batch"), closing: bool = Form(True)):
+                         model_name: str = Form("", alias="model")):
     try:
         audio = await asyncio.to_thread(decode_audio, await file.read())
     except subprocess.CalledProcessError as exc:
         raise HTTPException(status_code=400, detail=f"could not decode audio: {exc.stderr[:200]!r}")
-    async with lock:
-        t0 = time.time()
-        result = await asyncio.to_thread(transcribe, audio, hotwords or "", language or DEFAULT_LANGUAGE, mode == "live", closing)
+    t0 = time.time()
+    result = await asyncio.to_thread(transcribe, audio, hotwords or "", language or DEFAULT_LANGUAGE, model_name == LIVE_MODEL)
     logger.info("%.0f s audio in %.1f s, %d name swaps, language %s", len(audio) / SAMPLE_RATE, time.time() - t0,
                 result["name_swaps"], result["language"])
     return result
