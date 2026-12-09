@@ -32,7 +32,9 @@ CHUNKS_PER_BATCH = int(os.getenv("CHUNKS_PER_BATCH", "4"))
 BEAMS = int(os.getenv("BEAMS", "4"))
 BOOST_ALPHA = float(os.getenv("BOOST_ALPHA", "2"))
 LIVE_BEAMS = int(os.getenv("LIVE_BEAMS", "1"))
-NAME_BONUS = float(os.getenv("NAME_BONUS", "8"))  # 15 doubled the false names on our test meetings
+NAME_BONUS = float(os.getenv("NAME_BONUS", "10"))  # 10 with names.STOP_PENALTY: more names, no more false ones (AIM-3036 hill climb)
+# Live has no boosted decode; 0.65 finds more names live (+9 of 178 held-out) but adds ~1 false name per 2 meetings
+LIVE_FUZZY_MIN = float(os.getenv("LIVE_FUZZY_MIN", str(names.FUZZY_MIN)))
 SAMPLE_RATE = 16000
 DEVICE = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
 # The GPU is shared with the PII service and the Whisper workers: past this cap a request fails here instead of
@@ -148,7 +150,7 @@ def _transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: bo
                     boosted[k] = t
         final = []
         for k, text in enumerate(base):
-            cands = names.candidates(text, boosted[k], hotwords or "")
+            cands = names.candidates(text, boosted[k], hotwords or "", LIVE_FUZZY_MIN if live else names.FUZZY_MIN)
             if cands:
                 split = text.split()
                 with step():

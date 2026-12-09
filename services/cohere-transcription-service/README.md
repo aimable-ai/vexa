@@ -6,7 +6,7 @@ Cohere takes no hint words, so names are fixed per 35 s chunk:
 
 1. The plain beam-4 text is kept.
 2. A second decode with a name boost (NeMo's GPU phrase boosting, `boost.py`) and Dutch sound-alike matching (`names.py`) propose hint names.
-3. Cohere scores each proposal on the chunk's audio; a swap is kept only if `score(swapped) + NAME_BONUS >= score(original)`.
+3. Cohere scores each proposal on the chunk's audio; a swap is kept only if `score(swapped) + NAME_BONUS >= score(original)`. A swap that only replaces function words or fillers ("ik vind" → Pim) needs 4 more, a name inserted between two words 2 more.
 
 Word times come from Cohere's alignment heads on the final text.
 
@@ -22,7 +22,8 @@ The model (about 4 GB) downloads into `./models` on first start. Set the platfor
 
 | Env | Default | |
 |---|---|---|
-| `NAME_BONUS` | 8 | Higher finds more names but invents more (15 doubled the false names on our test meetings) |
+| `NAME_BONUS` | 10 | Higher finds more names but invents more. 10 found more names than 8 with no more false ones on held-out meetings; 15 doubled the false names |
+| `LIVE_FUZZY_MIN` | 0.8 | Sound-alike similarity that proposes a name in live windows. 0.65 finds more names live but adds about one false name per two meetings |
 | `DEFAULT_LANGUAGE` | empty | Used when a request names no language. Empty: Cohere detects it, which is unreliable on windows under 4 s, so set it (e.g. `nl`) when the bot sends none |
 | `GPU_MEMORY_GB` | 7 | Hard cap on this service's GPU memory, so it cannot starve the PII service or Whisper on a shared GPU |
 | `CHUNKS_PER_BATCH` | 4 | Chunks decoded together; lower it if the GPU runs out of memory |
