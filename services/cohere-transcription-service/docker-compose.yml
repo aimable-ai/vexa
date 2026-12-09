@@ -1,0 +1,25 @@
+# Batch transcription for Capture (AIM-3036). Runs next to the Whisper workers on the GPU box.
+services:
+  cohere-transcription:
+    build: .
+    container_name: cohere-transcription
+    environment:
+      - API_TOKEN=${API_TOKEN:?set API_TOKEN}
+      - HF_TOKEN=${HF_TOKEN:-}
+      - HF_HOME=/models
+      - NAME_BONUS=${NAME_BONUS:-8}
+      - CHUNKS_PER_BATCH=${CHUNKS_PER_BATCH:-4}
+      - DEFAULT_LANGUAGE=${DEFAULT_LANGUAGE:-}
+      - GPU_MEMORY_GB=${GPU_MEMORY_GB:-7}
+    volumes:
+      - ./models:/models
+    ports:
+      - "8084:8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
