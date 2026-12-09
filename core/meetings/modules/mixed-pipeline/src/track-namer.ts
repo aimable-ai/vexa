@@ -963,7 +963,11 @@ export class TrackNamer {
     // corroborating and the second appearing it looks exactly like a decidable 1-and-1. Eliminating
     // there is a race, not an argument — on the real m30 tape it produced the RIGHT answer for
     // entirely the WRONG reason, which is how it stayed invisible.
-    if (Math.max(atMs, this.newest) - this.rosterChangedAt < this.rosterSettleMs) return;
+    // Quiet SINCE THE TRACK WAS HEARD, not only since the last roster change: a newcomer's audio
+    // reaches us before their roster entry does (one scan, up to 5 s), so a roster that was quiet
+    // before they joined says nothing about whether their own name is in it yet.
+    const quietSince = Math.max(this.rosterChangedAt, this.trackFirstSeen.get(unnamed[0]) ?? -Infinity);
+    if (Math.max(atMs, this.newest) - quietSince < this.rosterSettleMs) return;
     const unclaimed = [...this.roster.keys()]
       .filter((n) => !this.owner.has(n) && !this.owner.has(this.canonicalCase(n)));
     if (unclaimed.length !== 1) return;
