@@ -21,6 +21,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor, LogitsProcessorList
 
 import names
+import silence
 from boost import NameBoost
 
 logging.basicConfig(level=logging.INFO)
@@ -128,12 +129,20 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
     """Batch: beam search, names proposed by the boosted decode and sound-alike matching. Live (short windows the bot
     resubmits every ~2 s): faster decode, sound-alike proposals only. A swap on a word cut off at the window's end
     does not reach the live transcript: the bot only confirms words two consecutive windows agree on.
-    A live window keeps the GPU for its whole (short) run; a recording gives way between its GPU steps."""
+    A live window keeps the GPU for its whole (short) run; a recording gives way between its GPU steps, and is
+    transcribed without its long silences (silence.py)."""
     if live:
         with gpu_turn(True):
             return _transcribe(audio, hotwords, language, True, nullcontext)
+    kept, pieces = silence.cut(audio, SAMPLE_RATE)
+    logger.info("%.0f s of %.0f s audio kept after cutting long silences", len(kept) / SAMPLE_RATE, len(audio) / SAMPLE_RATE)
     with recordings:
-        return _transcribe(audio, hotwords, language, False, lambda: gpu_turn(False))
+        result = _transcribe(kept, hotwords, language, False, lambda: gpu_turn(False))
+    for seg in result["segments"]:
+        silence.restore(seg["words"], pieces)
+        seg["start"], seg["end"] = seg["words"][0]["start"], seg["words"][-1]["end"]
+    result["duration"] = round(len(audio) / SAMPLE_RATE, 2)
+    return result
 
 
 @torch.inference_mode()
