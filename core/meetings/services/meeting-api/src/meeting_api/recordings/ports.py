@@ -55,9 +55,10 @@ class Storage(Protocol):
         ...
 
     async def delete(self, key: str) -> None:
-        """Remove ONE object. The only destructive operation on this port, used solely by the
-        captured-signal budget janitor — stated here rather than reached for through the concrete
-        client, so the blast radius is visible in the interface."""
+        """Remove ONE object. The only destructive operation on this port, used by the
+        captured-signal budget janitor and to move a chunk filed under a racing recording id —
+        stated here rather than reached for through the concrete client, so the blast radius is
+        visible in the interface."""
         ...
 
 

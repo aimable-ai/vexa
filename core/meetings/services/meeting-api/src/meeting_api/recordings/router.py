@@ -315,6 +315,8 @@ def build_router(
             content_type = "audio/wav"
         elif media_format == "webm":
             content_type = "audio/webm" if mf.get("type") == "audio" else "video/webm"
+        elif media_format == "mp4":
+            content_type = "video/mp4"
         else:
             content_type = "application/octet-stream"
 
