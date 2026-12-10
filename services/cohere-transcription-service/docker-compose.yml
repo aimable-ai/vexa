@@ -7,7 +7,8 @@ services:
       - API_TOKEN=${API_TOKEN:?set API_TOKEN}
       - HF_TOKEN=${HF_TOKEN:-}
       - HF_HOME=/models
-      - NAME_BONUS=${NAME_BONUS:-8}
+      - NAME_BONUS=${NAME_BONUS:-10}
+      - LIVE_FUZZY_MIN=${LIVE_FUZZY_MIN:-0.8}
       - CHUNKS_PER_BATCH=${CHUNKS_PER_BATCH:-4}
       - DEFAULT_LANGUAGE=${DEFAULT_LANGUAGE:-}
       - GPU_MEMORY_GB=${GPU_MEMORY_GB:-7}

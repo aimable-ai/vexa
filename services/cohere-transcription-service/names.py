@@ -4,7 +4,8 @@ Per chunk: keep the plain beam-4 text; propose name swaps from (a) a second, boo
 matching; Cohere's teacher-forced score on the chunk decides: a swap is kept if
     score(swapped) + BONUS >= score(original), one bonus per candidate (also when it fixes a repeat).
 Bot entries are dropped from the hints, no proposals on empty chunks, flat bonus per name
-(not per token), repeated mishearings fixed together, a starting vowel/h counts in the sound-alike skeleton.
+(not per token), repeated mishearings fixed together, a starting vowel/h counts in the sound-alike skeleton; a swap that only replaces
+function words, or inserts a name between words, needs a larger margin.
 """
 import difflib, re, unicodedata
 
@@ -12,7 +13,17 @@ PARTICLES = {"van", "der", "den", "ter", "ten", "de", "het", "la", "le", "du"}
 BOT = re.compile(r"note\s*taker|notetaker|\bbot\b|\.ai\b", re.I)
 MAX_SPAN = 4      # words of the original a single name may replace
 MAX_DIFF = 6      # longest differing stretch between the two decodes that still counts as a name proposal
-FUZZY_MIN = 0.8   # sound-alike similarity needed to propose
+FUZZY_MIN = 0.8   # sound-alike similarity needed to propose (post-meeting; live passes its own, see main.py)
+STOP_PENALTY = 4  # a swap that only replaces function words or fillers ("ik vind" -> Pim) needs this much more
+INSERT_PENALTY = 2  # so does a name put between two words, replacing nothing
+STOPWORDS = set("""
+de het een en maar dat die dit deze dan als ook nog wel niet geen te van op aan met voor naar bij uit om tot
+door over onder na zo er hier daar waar wat wie hoe ik je jij u hij zij ze wij mij mijn jouw zijn haar ons
+onze hun ben bent waren heb hebt heeft hebben kan kun kunnen wil wilt moet moeten gaat gaan ga doe doet doen
+zal zou nu al even toch dus want ja nee nou oke ok eh ehm uhm hm hmm mhm ah oh hè jawel zeg zegt vind vindt
+of in we me is was had okay uh um he the a an and or but that this to on at for with are be it i you she they
+my so yes no yeah yep well like just right actually basically also then there here what which who how not do
+does did have has will would can could should our your their them us its""".split())  # Dutch, then English (mixed and English calls)
 
 
 def norm(w: str) -> str:
@@ -53,7 +64,7 @@ def _same(a: list[str], name: str) -> bool:
     return " ".join(a) == " ".join(norm(x) for x in name.split())
 
 
-def fuzzy_proposals(words, phrases, surf):
+def fuzzy_proposals(words, phrases, surf, fuzzy_min: float = FUZZY_MIN):
     """(i, j, name): words[i:j] sounds like a hint name (single words and multi-word hint phrases)."""
     a = [norm(w) for w in words]; terms = set(surf); out = set()
     targets = {surf[t]: t for t in terms if t.isalpha()}
@@ -82,7 +93,7 @@ def fuzzy_proposals(words, phrases, surf):
                 ch = difflib.SequenceMatcher(a=s, b=targets[nm], autojunk=False).ratio()
                 if ks[0] != kt[0] and ch < 0.6:
                     continue
-                if max(sk, ch) >= FUZZY_MIN:
+                if max(sk, ch) >= fuzzy_min:
                     out.add((i, i + n, nm))
     return out
 
@@ -109,7 +120,7 @@ def boost_proposals(words, boosted, surf):
     return out
 
 
-def candidates(text: str, boosted: str, hot: str) -> list[tuple[tuple[int, int, str], ...]]:
+def candidates(text: str, boosted: str, hot: str, fuzzy_min: float = FUZZY_MIN) -> list[tuple[tuple[int, int, str], ...]]:
     """Candidate edit sets on `text`; each is a tuple of non-overlapping (i, j, name). Empty text gets none."""
     words = text.split()
     if not words:
@@ -117,7 +128,7 @@ def candidates(text: str, boosted: str, hot: str) -> list[tuple[tuple[int, int, 
     phrases, surf = hint_terms(hot)
     if not surf:
         return []
-    single = fuzzy_proposals(words, phrases, surf) | boost_proposals(words, boosted.split(), surf)
+    single = fuzzy_proposals(words, phrases, surf, fuzzy_min) | boost_proposals(words, boosted.split(), surf)
     cands = [(e,) for e in sorted(single)]
     # the same misheard words turned into the same name 2+ times: also try fixing all of them at once
     groups = {}
@@ -143,10 +154,19 @@ def apply(words: list[str], edits) -> str:
     return " ".join(ws)
 
 
+def penalty(words: list[str], c) -> float:
+    """Extra margin a candidate needs: it only replaces function words or fillers, or it replaces nothing."""
+    if all(j == i for i, j, _ in c):
+        return INSERT_PENALTY
+    if all(norm(w) in STOPWORDS for i, j, _ in c for w in words[i:j]):
+        return STOP_PENALTY
+    return 0.0
+
+
 def choose(text: str, cands, orig_score: float, cand_scores, bonus: float) -> tuple[str, list]:
     """Keep candidates that pass the check, best margin first, without overlaps; return the new text and the log."""
     words = text.split()
-    scored = sorted(((s + bonus - orig_score, c) for s, c in zip(cand_scores, cands)), key=lambda x: -x[0])
+    scored = sorted(((s + bonus - penalty(words, c) - orig_score, c) for s, c in zip(cand_scores, cands)), key=lambda x: -x[0])
     taken, acc, log = [], [], []
     for mg, c in scored:
         if mg < 0:
