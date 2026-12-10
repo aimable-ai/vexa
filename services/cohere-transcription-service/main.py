@@ -21,6 +21,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor, LogitsProcessorList
 
 import names
+import silence
 from boost import NameBoost
 
 logging.basicConfig(level=logging.INFO)
@@ -128,12 +129,35 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
     """Batch: beam search, names proposed by the boosted decode and sound-alike matching. Live (short windows the bot
     resubmits every ~2 s): faster decode, sound-alike proposals only. A swap on a word cut off at the window's end
     does not reach the live transcript: the bot only confirms words two consecutive windows agree on.
-    A live window keeps the GPU for its whole (short) run; a recording gives way between its GPU steps."""
+    A live window keeps the GPU for its whole (short) run; a recording gives way between its GPU steps, and is
+    transcribed without its long stretches of silence or noise; speech that got no words is decoded again (silence.py)."""
     if live:
         with gpu_turn(True):
             return _transcribe(audio, hotwords, language, True, nullcontext)
     with recordings:
-        return _transcribe(audio, hotwords, language, False, lambda: gpu_turn(False))
+        talk = silence.speech(audio, SAMPLE_RATE)
+        kept, pieces = silence.cut(audio, silence.keep_spans(talk, len(audio), SAMPLE_RATE), SAMPLE_RATE)
+        result = _transcribe(kept, hotwords, language, False, lambda: gpu_turn(False))
+        words = _on_recording_clock(result, pieces)
+        again = silence.missed(talk, words, len(audio), SAMPLE_RATE)
+        if again:  # speech Cohere returned no words for, decoded again on its own
+            extra, pieces = silence.cut(audio, again, SAMPLE_RATE)
+            more = _transcribe(extra, hotwords, language, False, lambda: gpu_turn(False))
+            words = sorted(words + _on_recording_clock(more, pieces), key=lambda w: w["start"])
+            result["name_swaps"] += more["name_swaps"]
+    logger.info("%.0f s of %.0f s audio decoded, %d stretches of speech without words decoded again",
+                len(kept) / SAMPLE_RATE, len(audio) / SAMPLE_RATE, len(again))
+    result["segments"] = _sentences(words)
+    result["text"] = " ".join(seg["text"].strip() for seg in result["segments"])
+    result["duration"] = round(len(audio) / SAMPLE_RATE, 2)
+    return result
+
+
+def _on_recording_clock(result: dict, pieces: list[tuple[float, float]]) -> list[dict]:
+    """The result's words, moved onto the recording's clock."""
+    words = [w for seg in result["segments"] for w in seg["words"]]
+    silence.restore(words, pieces)
+    return words
 
 
 @torch.inference_mode()
@@ -182,21 +206,26 @@ def _transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: bo
                   for w in ts["chunks"]]
         offset += float(sub["attention_mask"].sum()) * hop
         texts += final
-    segments, cur = [], []
-    for w in words:  # one segment per sentence
-        cur.append(w)
-        if w["word"].rstrip().endswith((".", "?", "!")):
-            segments.append(cur); cur = []
-    if cur:
-        segments.append(cur)
     return {
         "text": " ".join(t for t in texts if t),
         "language": language,  # Cohere names no language when it detects one
         "duration": round(len(audio) / SAMPLE_RATE, 2),
-        "segments": [{"id": i, "start": s[0]["start"], "end": s[-1]["end"], "text": "".join(w["word"] for w in s), "words": s}
-                     for i, s in enumerate(segments)],
+        "segments": _sentences(words),
         "name_swaps": swaps,
     }
+
+
+def _sentences(words: list[dict]) -> list[dict]:
+    """One segment per sentence."""
+    out, cur = [], []
+    for w in words:
+        cur.append(w)
+        if w["word"].rstrip().endswith((".", "?", "!")):
+            out.append(cur); cur = []
+    if cur:
+        out.append(cur)
+    return [{"id": i, "start": s[0]["start"], "end": s[-1]["end"], "text": "".join(w["word"] for w in s), "words": s}
+            for i, s in enumerate(out)]
 
 
 @app.get("/health")

@@ -6,3 +6,4 @@ librosa==0.11.0
 fastapi==0.165.2
 uvicorn==0.56.0
 python-multipart==0.0.34
+silero-vad==6.3.0

@@ -1,0 +1,73 @@
+"""Speech in a recording: long stretches without it come out before Cohere hears it, speech Cohere returned no words for
+is decoded again on its own, and word times go back onto the recording's clock.
+
+Cohere reads a recording in 35 s chunks. A chunk that is mostly silence or background noise (a fan, typing) makes it
+drop the few lines in it or loop. Silero voice detection finds the speech; every stretch without speech of MIN_QUIET s
+or more is cut, keeping KEEP s on each side, so every cut leaves a natural pause before the next speech.
+"""
+import numpy as np
+import torch
+from silero_vad import get_speech_timestamps, load_silero_vad
+
+THRESHOLD = 0.35  # Silero speech probability: 0.5 drops quiet speech, 0.25 lets more noise through
+MIN_QUIET = 1.0
+KEEP = 0.4
+MIN_MISSED = 0.5  # speech this long with no words is decoded again
+vad = load_silero_vad()  # keeps state per call: one recording at a time
+
+
+def speech(audio: np.ndarray, sr: int) -> list[tuple[int, int]]:
+    """Sample ranges Silero hears speech in. One CPU thread: the box's cores belong to the GPU services."""
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        ts = get_speech_timestamps(torch.from_numpy(audio.copy()), vad, sampling_rate=sr, threshold=THRESHOLD,
+                                   speech_pad_ms=0, min_silence_duration_ms=100, min_speech_duration_ms=0)
+    finally:
+        torch.set_num_threads(threads)
+    return [(t["start"], t["end"]) for t in ts]
+
+
+def keep_spans(talk: list[tuple[int, int]], n: int, sr: int) -> list[tuple[int, int]]:
+    """Sample ranges to keep: all but the stretches without speech of MIN_QUIET s or more, minus KEEP s at each edge."""
+    edges = [0] + [x for s, e in talk for x in (s, e)] + [n]
+    keep, start, pad = [], 0, int(KEEP * sr)
+    for q0, q1 in zip(edges[::2], edges[1::2]):  # stretches without speech: before, between and after
+        if q1 - q0 >= MIN_QUIET * sr:
+            if q0 + pad > start:
+                keep.append((start, q0 + pad))
+            start = q1 - pad
+    if start < n:
+        keep.append((start, n))
+    return keep
+
+
+def missed(talk: list[tuple[int, int]], words: list[dict], n: int, sr: int) -> list[tuple[int, int]]:
+    """Sample ranges (with KEEP s around them) of speech of MIN_MISSED s or more that got no words."""
+    mids = np.sort([(w["start"] + w["end"]) / 2 * sr for w in words])
+    pad = int(KEEP * sr)
+    out = []
+    for s, e in talk:
+        if e - s >= MIN_MISSED * sr and np.searchsorted(mids, s - pad) == np.searchsorted(mids, e + pad):
+            if out and s - pad <= out[-1][1]:
+                out[-1] = (out[-1][0], min(n, e + pad))
+            else:
+                out.append((max(0, s - pad), min(n, e + pad)))
+    return out
+
+
+def cut(audio: np.ndarray, spans: list[tuple[int, int]], sr: int) -> tuple[np.ndarray, list[tuple[float, float]]]:
+    """The spans joined end to end, and per span (start in the joined audio, start in the recording)."""
+    pieces, at = [], 0
+    for s, e in spans:
+        pieces.append((at / sr, s / sr))
+        at += e - s
+    return (np.concatenate([audio[s:e] for s, e in spans]) if spans else audio[:0]), pieces
+
+
+def restore(words: list[dict], pieces: list[tuple[float, float]]) -> None:
+    """Moves each word onto the recording's clock by the piece holding its midpoint."""
+    for w in words:
+        mid = (w["start"] + w["end"]) / 2
+        shift = next(orig - kept for kept, orig in reversed(pieces) if kept <= mid)
+        w["start"], w["end"] = round(w["start"] + shift, 2), round(w["end"] + shift, 2)
