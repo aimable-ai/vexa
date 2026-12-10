@@ -138,26 +138,26 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
         talk = silence.speech(audio, SAMPLE_RATE)
         kept, pieces = silence.cut(audio, silence.keep_spans(talk, len(audio), SAMPLE_RATE), SAMPLE_RATE)
         result = _transcribe(kept, hotwords, language, False, lambda: gpu_turn(False))
-        segments = _on_recording_clock(result["segments"], pieces)
-        again = silence.missed(talk, [w for seg in segments for w in seg["words"]], len(audio), SAMPLE_RATE)
+        words = _on_recording_clock(result, pieces)
+        again = silence.missed(talk, words, len(audio), SAMPLE_RATE)
         if again:  # speech Cohere returned no words for, decoded again on its own
             extra, pieces = silence.cut(audio, again, SAMPLE_RATE)
             more = _transcribe(extra, hotwords, language, False, lambda: gpu_turn(False))
-            segments = sorted(segments + _on_recording_clock(more["segments"], pieces), key=lambda seg: seg["start"])
+            words = sorted(words + _on_recording_clock(more, pieces), key=lambda w: w["start"])
             result["name_swaps"] += more["name_swaps"]
     logger.info("%.0f s of %.0f s audio decoded, %d stretches of speech without words decoded again",
                 len(kept) / SAMPLE_RATE, len(audio) / SAMPLE_RATE, len(again))
-    result["segments"] = [dict(seg, id=i) for i, seg in enumerate(segments)]
-    result["text"] = " ".join(seg["text"].strip() for seg in segments)
+    result["segments"] = _sentences(words)
+    result["text"] = " ".join(seg["text"].strip() for seg in result["segments"])
     result["duration"] = round(len(audio) / SAMPLE_RATE, 2)
     return result
 
 
-def _on_recording_clock(segments: list[dict], pieces: list[tuple[float, float]]) -> list[dict]:
-    for seg in segments:
-        silence.restore(seg["words"], pieces)
-        seg["start"], seg["end"] = seg["words"][0]["start"], seg["words"][-1]["end"]
-    return segments
+def _on_recording_clock(result: dict, pieces: list[tuple[float, float]]) -> list[dict]:
+    """The result's words, moved onto the recording's clock."""
+    words = [w for seg in result["segments"] for w in seg["words"]]
+    silence.restore(words, pieces)
+    return words
 
 
 @torch.inference_mode()
@@ -206,21 +206,26 @@ def _transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: bo
                   for w in ts["chunks"]]
         offset += float(sub["attention_mask"].sum()) * hop
         texts += final
-    segments, cur = [], []
-    for w in words:  # one segment per sentence
-        cur.append(w)
-        if w["word"].rstrip().endswith((".", "?", "!")):
-            segments.append(cur); cur = []
-    if cur:
-        segments.append(cur)
     return {
         "text": " ".join(t for t in texts if t),
         "language": language,  # Cohere names no language when it detects one
         "duration": round(len(audio) / SAMPLE_RATE, 2),
-        "segments": [{"id": i, "start": s[0]["start"], "end": s[-1]["end"], "text": "".join(w["word"] for w in s), "words": s}
-                     for i, s in enumerate(segments)],
+        "segments": _sentences(words),
         "name_swaps": swaps,
     }
+
+
+def _sentences(words: list[dict]) -> list[dict]:
+    """One segment per sentence."""
+    out, cur = [], []
+    for w in words:
+        cur.append(w)
+        if w["word"].rstrip().endswith((".", "?", "!")):
+            out.append(cur); cur = []
+    if cur:
+        out.append(cur)
+    return [{"id": i, "start": s[0]["start"], "end": s[-1]["end"], "text": "".join(w["word"] for w in s), "words": s}
+            for i, s in enumerate(out)]
 
 
 @app.get("/health")
