@@ -130,19 +130,34 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
     resubmits every ~2 s): faster decode, sound-alike proposals only. A swap on a word cut off at the window's end
     does not reach the live transcript: the bot only confirms words two consecutive windows agree on.
     A live window keeps the GPU for its whole (short) run; a recording gives way between its GPU steps, and is
-    transcribed without its long silences (silence.py)."""
+    transcribed without its long stretches of silence or noise; speech that got no words is decoded again (silence.py)."""
     if live:
         with gpu_turn(True):
             return _transcribe(audio, hotwords, language, True, nullcontext)
-    kept, pieces = silence.cut(audio, SAMPLE_RATE)
-    logger.info("%.0f s of %.0f s audio kept after cutting long silences", len(kept) / SAMPLE_RATE, len(audio) / SAMPLE_RATE)
     with recordings:
+        talk = silence.speech(audio, SAMPLE_RATE)
+        kept, pieces = silence.cut(audio, silence.keep_spans(talk, len(audio), SAMPLE_RATE), SAMPLE_RATE)
         result = _transcribe(kept, hotwords, language, False, lambda: gpu_turn(False))
-    for seg in result["segments"]:
-        silence.restore(seg["words"], pieces)
-        seg["start"], seg["end"] = seg["words"][0]["start"], seg["words"][-1]["end"]
+        segments = _on_recording_clock(result["segments"], pieces)
+        again = silence.missed(talk, [w for seg in segments for w in seg["words"]], len(audio), SAMPLE_RATE)
+        if again:  # speech Cohere returned no words for, decoded again on its own
+            extra, pieces = silence.cut(audio, again, SAMPLE_RATE)
+            more = _transcribe(extra, hotwords, language, False, lambda: gpu_turn(False))
+            segments = sorted(segments + _on_recording_clock(more["segments"], pieces), key=lambda seg: seg["start"])
+            result["name_swaps"] += more["name_swaps"]
+    logger.info("%.0f s of %.0f s audio decoded, %d stretches of speech without words decoded again",
+                len(kept) / SAMPLE_RATE, len(audio) / SAMPLE_RATE, len(again))
+    result["segments"] = [dict(seg, id=i) for i, seg in enumerate(segments)]
+    result["text"] = " ".join(seg["text"].strip() for seg in segments)
     result["duration"] = round(len(audio) / SAMPLE_RATE, 2)
     return result
+
+
+def _on_recording_clock(segments: list[dict], pieces: list[tuple[float, float]]) -> list[dict]:
+    for seg in segments:
+        silence.restore(seg["words"], pieces)
+        seg["start"], seg["end"] = seg["words"][0]["start"], seg["words"][-1]["end"]
+    return segments
 
 
 @torch.inference_mode()

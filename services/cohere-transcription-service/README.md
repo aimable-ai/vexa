@@ -10,7 +10,7 @@ Cohere takes no hint words, so names are fixed per 35 s chunk:
 
 Word times come from Cohere's alignment heads on the final text.
 
-**Silence:** before decoding a recording, every quiet run of 1 s or more (RMS under the bot's 0.0025 near-silence gate per 100 ms) is cut, keeping 0.4 s on each side, and word times are moved back onto the recording's clock (`silence.py`). In a 35 s chunk that is mostly silence the model drops short lines or loops; on six internal meetings the cut took the missed lines from 32 to 11 and left no words on silence. A chunk that still loops is decoded again without repeated 4-grams.
+**Silence and noise:** before decoding a recording, Silero voice detection (threshold 0.35) finds the speech, and every stretch without speech of 1 s or more is cut, keeping 0.4 s on each side; word times are moved back onto the recording's clock (`silence.py`). In a 35 s chunk that is mostly silence or background noise the model drops short lines or loops. A chunk that still loops is decoded again without repeated 4-grams.
 
 **Live captions:** the meeting bot sends short windows with `model=cohere-live` and the meeting's hint words as `hotwords`. Live windows use a faster decode (`LIVE_BEAMS`, default 1) and sound-alike proposals only, and go before post-meeting recordings: a recording waits between its batches of chunks while a live window is waiting.
 
