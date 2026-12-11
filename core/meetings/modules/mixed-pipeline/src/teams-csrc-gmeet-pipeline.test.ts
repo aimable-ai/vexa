@@ -136,16 +136,26 @@ for (let index = 0; index < 8; index++) {
 await timeoutPipeline.requestTranscription(840);
 timeoutNow = 4001;
 timeoutPipeline.feedMixedAudio(new Float32Array(8000).fill(0.1), timeoutNow);
-check('four-second timeout promotes the last clean draft without waiting for turn close',
+check('a 4-second first-pass draft stays pending so LocalAgreement-2 can still confirm or revise it',
+  !timeoutSegments.some((segment) => segment.completed),
+  JSON.stringify(timeoutSegments));
+for (let index = 9; index <= 20; index++) {
+  timeoutNow = index * 500;
+  timeoutPipeline.feedMixedAudio(new Float32Array(8000).fill(0.1), timeoutNow);
+}
+timeoutNow = 10001;
+timeoutPipeline.feedMixedAudio(new Float32Array(8000).fill(0.1), timeoutNow);
+check('ten-second timeout promotes the last clean draft without waiting for turn close',
   timeoutSegments.some((segment) => segment.completed && segment.text.includes('bits and pieces but we are back now')),
   JSON.stringify(timeoutSegments));
-timeoutNow = 5500;
+timeoutNow = 10500;
+timeoutPipeline.feedMixedAudio(new Float32Array(8000).fill(0.1), timeoutNow);
 await timeoutPipeline.requestTranscription(840);
 check('a timeout-promoted row continues growing as completed without reverting to draft',
   timeoutSegments.some((segment) => segment.completed && segment.text.endsWith('and ready to continue'))
     && !timeoutSegments.some((segment) => !segment.completed && segment.text.endsWith('and ready to continue')),
   JSON.stringify(timeoutSegments));
-timeoutPipeline.recordTransportEvent({ csrc: 840, active: false, tMs: 4000 });
+timeoutPipeline.recordTransportEvent({ csrc: 840, active: false, tMs: 11000 });
 await timeoutPipeline.flush();
 check('timeout/terminal flush promotes the last clean draft when LocalAgreement never confirms',
   timeoutSegments.some((segment) => segment.completed && segment.text.includes('bits and pieces but we are back now')),

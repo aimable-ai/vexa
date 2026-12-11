@@ -67,7 +67,8 @@ export interface TeamsCsrcGmeetPipelineOptions {
   handoverCatchUpMs?: number;
   /** Maximum Whisper segment overhang past a CSRC ownership edge. Default: 600 ms. */
   ownershipSlackMs?: number;
-  /** Persist the latest clean GMeet draft if confirmation has not arrived. Default: 4000 ms. */
+  /** Persist the latest clean GMeet draft if confirmation has not arrived. Default: 10000 ms (gives
+   *  LocalAgreement-2 multiple 2 s passes to confirm or revise a forming draft before promoting it). */
   persistTimeoutMs?: number;
   /** GMeet-compatible window tuning. Defaults are identical to Google Meet. */
   buffer?: GmeetCompatibleBufferConfig;
@@ -180,7 +181,7 @@ export class TeamsCsrcGmeetPipeline {
     this.lookbackMs = Math.max(0, options.lookbackMs ?? 600);
     this.ownershipLookbackMs = Math.max(0, options.ownershipLookbackMs ?? 1200);
     this.ownershipSlackMs = Math.max(0, options.ownershipSlackMs ?? 600);
-    this.persistTimeoutMs = Math.max(0, options.persistTimeoutMs ?? 4000);
+    this.persistTimeoutMs = Math.max(0, options.persistTimeoutMs ?? 10000);
     this.trackNamer = new TrackNamer({
       selfName: options.selfName,
       // Teams sometimes exposes a media/topic handle — a session subject rather than the human's
