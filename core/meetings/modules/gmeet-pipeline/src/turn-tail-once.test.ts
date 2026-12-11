@@ -92,6 +92,22 @@ async function main() {
     check('the next window is only the new audio', s.submitted.length === 3 && Math.abs((s.submitted.at(-1) ?? 0) - 2) < 0.01, s.submitted);
   }
 
+  console.log('a word cut at the end of a confirmed window is kept for the next');
+  {
+    const s = setup();
+    s.speak(3);
+    await s.submit();
+    s.mgr.handleTranscriptionResult(KEY, TEXT, 2.2, SEGS);
+    s.roomTone(1.75);
+    s.speak(0.25);      // "To-" starts right at the window boundary
+    await s.submit();
+    s.mgr.handleTranscriptionResult(KEY, TEXT, 2.2, SEGS);
+    s.speak(2);         // "-morrow." completes the cut-off word
+    await s.submit();
+    const nextLen = s.submitted.at(-1) ?? 0;
+    check('keeps the cut-off 0.25 s speech without re-decoding finished words', Math.abs(nextLen - 2.25) < 0.05, s.submitted);
+  }
+
   console.log('word-prefix confirmations keep the unconfirmed rest');
   {
     const s = setup();

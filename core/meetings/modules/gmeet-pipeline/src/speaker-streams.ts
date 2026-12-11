@@ -1,6 +1,6 @@
 import { log } from './log.js';
 import { isHallucination } from './hallucination-filter.js';
-import { longestCommonWordPrefix } from '@vexa/transcribe-buffer';
+import { longestCommonWordPrefix, confirmedWindowEnd } from '@vexa/transcribe-buffer';
 
 /**
  * Per-speaker audio buffer with offset-based sliding window.
@@ -421,7 +421,7 @@ export class SpeakerStreamManager {
       // whole window (decoding it again re-publishes the last words or a stock phrase over the room
       // tone); when it holds speech (a word cut at the window's end), stop at the segment end.
       this.emitSegment(buffer, trimmed);
-      this.advanceOffset(buffer, this.confirmedEnd(buffer, segmentEndSec));
+      this.advanceOffset(buffer, confirmedWindowEnd(buffer.submittedAudio, buffer.submittedSamples, this.sampleRate, segmentEndSec));
     } else if (this.onSegmentPending) {
       // Still forming — emit the whole draft as pending (no per-segment timing here).
       // Remember it (text + the id it went out under) so a turn-close can FINALIZE it
@@ -618,14 +618,6 @@ export class SpeakerStreamManager {
       && buffer.submittedSamples <= SHORT_REPLY_MAX_SEC * this.sampleRate
       && SHORT_REPLIES.has(text.toLowerCase().replace(/[^\p{L}\s]/gu, '').trim())
       && this.loudestBlockRms(buffer.chunks) >= SPEECH_BLOCK_RMS;
-  }
-
-  /** Where a confirmed window ends: all of it, unless the audio past Whisper's last segment is speech. */
-  private confirmedEnd(buffer: SpeakerBuffer, segmentEndSec?: number): number {
-    if (segmentEndSec == null || !buffer.submittedAudio) return buffer.submittedSamples;
-    const segEnd = Math.min(buffer.submittedSamples, Math.floor(segmentEndSec * this.sampleRate));
-    const rest = buffer.submittedAudio.subarray(segEnd, buffer.submittedSamples);
-    return rest.length > 0 && this.loudestBlockRms([rest]) >= SPEECH_BLOCK_RMS ? segEnd : buffer.submittedSamples;
   }
 
   /** RMS of the loudest 100 ms block across the chunks. */

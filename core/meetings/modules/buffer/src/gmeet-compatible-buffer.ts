@@ -144,6 +144,40 @@ export interface GmeetCompatibleBufferConfig {
 /** Speech-level audio: a loudest 100 ms block at or above this RMS (room tone stays below). */
 const SPEECH_BLOCK_RMS = 0.02;
 
+/**
+ * Where a confirmed full-text window ends: the whole window unless its tail (last 300 ms) still
+ * holds speech past Whisper's last segment (e.g. a word cut off at the boundary). Walks back to any
+ * preceding quiet gap or `segmentEndSec`, so trailing room tone never re-submits finished words.
+ */
+export function confirmedWindowEnd(
+  submittedAudio: Float32Array | null,
+  submittedSamples: number,
+  sampleRate: number,
+  segmentEndSec?: number,
+): number {
+  if (segmentEndSec == null || !Number.isFinite(segmentEndSec) || !submittedAudio) return submittedSamples;
+  const segEnd = Math.min(submittedSamples, Math.max(0, Math.floor(segmentEndSec * sampleRate)));
+  if (segEnd >= submittedSamples) return submittedSamples;
+  const block = Math.max(1, Math.floor(sampleRate / 10));
+  const tailStart = Math.max(segEnd, submittedSamples - 3 * block);
+  let lastSpeechEnd = -1;
+  for (let end = submittedSamples; end > tailStart; end -= block) {
+    const start = Math.max(segEnd, end - block);
+    if (rms(submittedAudio.subarray(start, end)) >= SPEECH_BLOCK_RMS) {
+      lastSpeechEnd = end;
+      break;
+    }
+  }
+  if (lastSpeechEnd < 0) return submittedSamples;
+  let pos = lastSpeechEnd;
+  while (pos > segEnd) {
+    const prev = Math.max(segEnd, pos - block);
+    if (rms(submittedAudio.subarray(prev, pos)) < SPEECH_BLOCK_RMS) break;
+    pos = prev;
+  }
+  return pos;
+}
+
 export function rms(samples: Float32Array): number {
   if (samples.length === 0) return 0;
   let sum = 0;
@@ -478,7 +512,7 @@ export class GmeetCompatibleBuffer {
       // rest past Whisper's last segment is room tone, advance past the whole window (decoding it again
       // re-publishes the last words or a stock phrase); when it holds speech, stop at the segment end.
       this.emitSegment(buffer, trimmed);
-      this.advanceOffset(buffer, this.confirmedEnd(buffer, segmentEndSec));
+      this.advanceOffset(buffer, confirmedWindowEnd(buffer.submittedAudio, buffer.submittedSamples, this.sampleRate, segmentEndSec));
     } else if (this.onSegmentPending) {
       // Still forming — emit the whole draft as pending (no per-segment timing here).
       // Remember it (text + the id it went out under) so a turn-close can FINALIZE it
@@ -835,17 +869,6 @@ export class GmeetCompatibleBuffer {
    * @param samples - covered samples from the start of the submitted window: a confirmed
    *                  word-prefix's last segment end, or the whole window for a full-text match.
    */
-  /** Where a confirmed window ends: all of it, unless the audio past Whisper's last segment is speech. */
-  private confirmedEnd(buffer: SpeakerBuffer, segmentEndSec?: number): number {
-    if (segmentEndSec == null || !buffer.submittedAudio) return buffer.submittedSamples;
-    const segEnd = Math.min(buffer.submittedSamples, Math.floor(segmentEndSec * this.sampleRate));
-    const rest = buffer.submittedAudio.subarray(segEnd, buffer.submittedSamples);
-    const block = Math.floor(this.sampleRate / 10);
-    let loudest = 0;
-    for (let i = 0; i < rest.length; i += block) loudest = Math.max(loudest, rms(rest.subarray(i, i + block)));
-    return loudest >= SPEECH_BLOCK_RMS ? segEnd : buffer.submittedSamples;
-  }
-
   private advanceOffset(buffer: SpeakerBuffer, samples: number): void {
     // Audio past this point is unconfirmed: words Whisper read but did not confirm yet, or audio
     // fed while the request was in flight. It accumulates with new audio for the next submission.
