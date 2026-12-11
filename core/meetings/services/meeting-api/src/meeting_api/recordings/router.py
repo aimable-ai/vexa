@@ -16,7 +16,7 @@ import os
 from typing import Optional
 
 from fastapi import APIRouter, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .ports import RecordingRepo, Storage
 from .service import (
@@ -110,6 +110,16 @@ async def _storage_get_range(storage: Storage, key: str, start: int, end: int) -
     if getter is None:
         return None
     return await getter(key, start, end)
+
+
+# Slice size when streaming a whole master from storage: memory stays at one slice per download
+# instead of the full file (an hour of video is ~100 MB).
+_STREAM_SLICE_BYTES = 8 << 20
+
+
+async def _iter_storage_slices(storage: Storage, key: str, total: int):
+    for start in range(0, total, _STREAM_SLICE_BYTES):
+        yield await storage.get_range(key, start, min(start + _STREAM_SLICE_BYTES, total) - 1)
 
 
 def build_router(
@@ -331,6 +341,12 @@ def build_router(
             total = len(full_body)
 
         rng = _parse_range(range_header, total)  # may raise 416
+        if rng is None and full_body is None and getattr(storage, "get_range", None) is not None:
+            return StreamingResponse(
+                _iter_storage_slices(storage, storage_path, total),
+                media_type=content_type,
+                headers={"Accept-Ranges": "bytes", "Content-Length": str(total)},
+            )
         if rng is None:
             data = full_body if full_body is not None else await storage.get(storage_path)
             return Response(

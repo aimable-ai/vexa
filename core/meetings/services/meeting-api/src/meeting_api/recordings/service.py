@@ -15,6 +15,7 @@ golden-locked — this module only orchestrates the IO + the JSONB bookkeeping a
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -222,6 +223,22 @@ async def upload_signal_tape(
             "meeting_id": meeting_id, "part": part}
 
 
+# Parts fetched at once while assembling a master. One by one, a 3-hour video (720 parts at ~43 ms per
+# S3 GET) took 31 s before the first byte, past the gateway's 30 s read timeout.
+_PART_FETCH_CONCURRENCY = 8
+
+
+async def _get_parts(storage: Storage, keys: list[str]) -> list[bytes]:
+    """Fetch the parts in parallel (bounded), in ``keys`` order."""
+    sem = asyncio.Semaphore(_PART_FETCH_CONCURRENCY)
+
+    async def one(key: str) -> bytes:
+        async with sem:
+            return await storage.get(key)
+
+    return list(await asyncio.gather(*(one(k) for k in keys)))
+
+
 async def finalize_master(
     repo: RecordingRepo,
     storage: Storage,
@@ -286,7 +303,7 @@ async def finalize_master(
                 fields={"recording_id": recording_id, "media_type": media_type,
                         "prior_assembled_count": assembled_count, "new_count": listed_count},
             )
-        chunks = [await storage.get(k) for k in keys]
+        chunks = await _get_parts(storage, keys)
         master_bytes = build_recording_master(chunks, media_format)
         await storage.upload(master_key, master_bytes, content_type=_content_type(media_format))
 
