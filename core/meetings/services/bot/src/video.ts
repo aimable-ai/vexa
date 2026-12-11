@@ -10,13 +10,14 @@ import type { Invocation } from './config.js';
 
 const FLUSH_MS = 15_000;
 
+// The bot's browser shows remote video at ~15 fps, so a faster grab only stores duplicate frames.
 export function ffmpegVideoArgs(display: string, x: number, y: number, w: number, h: number): string[] {
   return [
     '-nostdin', '-loglevel', 'error',
-    '-f', 'x11grab', '-draw_mouse', '0', '-framerate', '30',
+    '-f', 'x11grab', '-draw_mouse', '0', '-framerate', '15',
     '-video_size', `${w}x${h}`, '-grab_x', String(x), '-grab_y', String(y), '-i', display,
     '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-maxrate', '1500k', '-bufsize', '3000k',
-    '-g', '120', '-pix_fmt', 'yuv420p', '-threads', '1', '-an',
+    '-g', '60', '-pix_fmt', 'yuv420p', '-threads', '1', '-an',
     '-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1',
   ];
 }
