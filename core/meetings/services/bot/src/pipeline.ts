@@ -546,17 +546,19 @@ export function createTranscribe(inv: Invocation, participantNames?: () => strin
   if (inv.transcribeEnabled === false || !inv.transcriptionServiceUrl) {
     return async () => ({ text: '', language: inv.language ?? 'en', duration: 0, segments: [] });
   }
+  const language = inv.language?.trim() || undefined;
+  // Whisper has ONE prompt slot and keeps its END: the vocabulary bias leads, participant names
+  // follow, the lane's continuity context comes last.
+  const bias = inv.initialPrompt?.trim() || undefined;
+  const cohere = inv.transcriptionModel === 'cohere-live';
   const client = new TranscriptionClient({
     serviceUrl: inv.transcriptionServiceUrl,
     apiToken: inv.transcriptionServiceToken,
     model: inv.transcriptionModel ?? undefined,
     keepTerms: (inv.initialPrompt ?? '').split(','),
+    // Cohere uses MeetingLanguage below; disable LanguageLock so the two never fight over opening small talk.
+    disableLangLock: cohere,
   });
-  const language = inv.language ?? undefined;
-  // Whisper has ONE prompt slot and keeps its END: the vocabulary bias leads, participant names
-  // follow, the lane's continuity context comes last.
-  const bias = inv.initialPrompt?.trim() || undefined;
-  const cohere = inv.transcriptionModel === 'cohere-live';
   // Cohere decodes in the language it is told; a meeting without one gets it from Cohere's own detections.
   const meeting = cohere && !language ? new MeetingLanguage() : null;
   return async (pcm, prompt) => {

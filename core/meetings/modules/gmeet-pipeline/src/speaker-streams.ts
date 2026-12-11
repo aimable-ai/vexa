@@ -1,6 +1,6 @@
 import { log } from './log.js';
 import { isHallucination } from './hallucination-filter.js';
-import { longestCommonWordPrefix, confirmedWindowEnd } from '@vexa/transcribe-buffer';
+import { longestCommonWordPrefix, confirmedWindowEnd, SPEECH_BLOCK_RMS } from '@vexa/transcribe-buffer';
 
 /**
  * Per-speaker audio buffer with offset-based sliding window.
@@ -84,9 +84,6 @@ const SHORT_REPLIES = new Set([
   'yes', 'yeah', 'yep', 'no', 'nope', 'okay', 'ok', 'sure', 'right', 'exactly', 'thanks', 'thank you', 'great',
   'ja', 'nee', 'jawel', 'klopt', 'precies', 'prima', 'oké', 'top', 'dank je', 'dank u',
 ]);
-/** Speech-level audio: a loudest 100 ms block at or above this RMS. Breath, clicks and room tone open a
- *  turn on a single loud peak but stay below it. */
-const SPEECH_BLOCK_RMS = 0.02;
 
 export interface SpeakerStreamManagerConfig {
   /** Minimum unconfirmed audio before submission (seconds). Default: 2 */
@@ -616,22 +613,18 @@ export class SpeakerStreamManager {
       && buffer.windowStartMs === buffer.bufferStartMs
       && buffer.submittedSamples >= MIN_FLUSH_AUDIO_SEC * this.sampleRate
       && buffer.submittedSamples <= SHORT_REPLY_MAX_SEC * this.sampleRate
-      && SHORT_REPLIES.has(text.toLowerCase().replace(/[^\p{L}\s]/gu, '').trim())
-      && this.loudestBlockRms(buffer.chunks) >= SPEECH_BLOCK_RMS;
+      && SHORT_REPLIES.has(text.normalize('NFC').toLowerCase().replace(/[^\p{L}]+/gu, ' ').trim())
+      && this.hasSpeechBlock(buffer.submittedAudio);
   }
 
-  /** RMS of the loudest 100 ms block across the chunks. */
-  private loudestBlockRms(chunks: Float32Array[]): number {
-    const block = Math.floor(this.sampleRate / 10);
-    let best = 0, sum = 0, n = 0;
-    for (const chunk of chunks) {
-      for (let i = 0; i < chunk.length; i++) {
-        sum += chunk[i] * chunk[i];
-        if (++n === block) { best = Math.max(best, sum / n); sum = 0; n = 0; }
-      }
+  /** Whether any full 100 ms block in the submitted window reaches speech-level RMS (clicks/partial tails excluded). */
+  private hasSpeechBlock(audio: Float32Array | null): boolean {
+    if (!audio) return false;
+    const block = Math.max(1, Math.floor(this.sampleRate / 10));
+    for (let i = 0; i + block <= audio.length; i += block) {
+      if (rms(audio.subarray(i, i + block)) >= SPEECH_BLOCK_RMS) return true;
     }
-    if (n > 0) best = Math.max(best, sum / n);
-    return Math.sqrt(best);
+    return false;
   }
 
   private unconfirmedSamples(buffer: SpeakerBuffer): number {

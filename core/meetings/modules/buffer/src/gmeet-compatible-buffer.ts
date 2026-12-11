@@ -140,9 +140,8 @@ export interface GmeetCompatibleBufferConfig {
   isHallucination?: (text: string) => boolean;
 }
 
-/** Root-mean-square energy of a PCM window in [-1,1]; the near-silent oracle (#617). */
 /** Speech-level audio: a loudest 100 ms block at or above this RMS (room tone stays below). */
-const SPEECH_BLOCK_RMS = 0.02;
+export const SPEECH_BLOCK_RMS = 0.02;
 
 /**
  * Where a confirmed full-text window ends: the whole window unless its tail (last 300 ms) still
@@ -155,7 +154,8 @@ export function confirmedWindowEnd(
   sampleRate: number,
   segmentEndSec?: number,
 ): number {
-  if (segmentEndSec == null || !Number.isFinite(segmentEndSec) || !submittedAudio) return submittedSamples;
+  if (segmentEndSec == null || !Number.isFinite(segmentEndSec) || segmentEndSec <= 0) return submittedSamples;
+  if (!submittedAudio) return submittedSamples || Math.floor(segmentEndSec * sampleRate);
   const segEnd = Math.min(submittedSamples, Math.max(0, Math.floor(segmentEndSec * sampleRate)));
   if (segEnd >= submittedSamples) return submittedSamples;
   const block = Math.max(1, Math.floor(sampleRate / 10));
@@ -169,7 +169,7 @@ export function confirmedWindowEnd(
     }
   }
   if (lastSpeechEnd < 0) return submittedSamples;
-  let pos = lastSpeechEnd;
+  let pos = Math.max(segEnd, lastSpeechEnd - block);
   while (pos > segEnd) {
     const prev = Math.max(segEnd, pos - block);
     if (rms(submittedAudio.subarray(prev, pos)) < SPEECH_BLOCK_RMS) break;
@@ -178,6 +178,7 @@ export function confirmedWindowEnd(
   return pos;
 }
 
+/** Root-mean-square energy of a PCM window in [-1,1]; the near-silent oracle (#617). */
 export function rms(samples: Float32Array): number {
   if (samples.length === 0) return 0;
   let sum = 0;

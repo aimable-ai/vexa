@@ -150,11 +150,13 @@ export function createGmeetPipeline(opts: GmeetPipelineOptions): GmeetPipeline {
   // hides a pause of up to 2.5 s from the silence gap: without this, their next words after a reply
   // ("Yes.") land in the same turn, whose segment then starts before the reply. Speech over speech
   // (overlap, a backchannel while they talk) never closes a turn: their loudMs stays recent.
-  const handOver = (channel: number, tsMs: number) => {
+  const handOver = (channel: number, glowName: string | undefined, tsMs: number) => {
     const own = chan.get(channel);
     const closing = new Set<{ key: string; name: string; startMs: number; lastMs: number; loudMs: number }>();
     for (const [c, o] of chan) {
       if (c === channel || o === own || tsMs - o.loudMs < HANDOVER_QUIET) continue;
+      // Same-speaker channel hop (HOP_MERGE): don't close the speaker's own turn on another channel.
+      if (HOP_MERGE && glowName && glowName !== UNKNOWN && o.name === glowName && tsMs - o.lastMs <= ONSET_GAP) continue;
       chan.delete(c);
       handedOver.add(c);
       closing.add(o);
@@ -165,7 +167,7 @@ export function createGmeetPipeline(opts: GmeetPipelineOptions): GmeetPipeline {
   return {
     feedAudio: (channel, glowName, pcm, tsMs) => {
       const loud = peakOf(pcm) > QUIET_PEAK;
-      if (loud && rms(pcm) >= SPEECH_RMS) handOver(channel, tsMs);
+      if (loud && rms(pcm) >= SPEECH_RMS) handOver(channel, glowName, tsMs);
       if (handedOver.has(channel)) {
         if (!loud) return;               // the closed turn's room tone: the next turn opens on speech
         handedOver.delete(channel);

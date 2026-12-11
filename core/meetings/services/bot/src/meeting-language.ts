@@ -42,8 +42,11 @@ export class MeetingLanguage {
     this.tally[language] = (this.tally[language] ?? 0) + words;
     const total = Object.values(this.tally).reduce((a, b) => a + b, 0);
     if (total < PICK_WORDS) return;
-    this.leader = Object.entries(this.tally).sort((a, b) => b[1] - a[1])[0][0];
-    if (total < SETTLE_WORDS) return;
+    const [leader, leaderWords] = Object.entries(this.tally).sort((a, b) => b[1] - a[1])[0];
+    this.leader = leader;
+    // Require the leader itself to clear SETTLE_WORDS with a clear dominance margin so opening small talk
+    // in another language (e.g. 80 English words + 70 Dutch words) never locks the meeting prematurely.
+    if (leaderWords < SETTLE_WORDS || leaderWords / total < 0.7) return;
     this.settled = this.leader;
     this.log(`[bot] stt: meeting language ${this.settled} (${JSON.stringify(this.tally)} words)`);
   }

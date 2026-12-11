@@ -25,7 +25,7 @@ const SEGS = [
 ];
 
 function setup() {
-  const mgr = new GmeetCompatibleBuffer({ scheduleSubmissions: false, now: () => now, log: () => {} });
+  const mgr = new GmeetCompatibleBuffer({ scheduleSubmissions: false, now: () => now });
   const submitted: number[] = [];
   const confirmed: string[] = [];
   mgr.onSegmentReady = (_id, _name, audio) => { submitted.push(audio.length / SR); };
@@ -67,6 +67,22 @@ async function main() {
     s.speak(1);
     await s.mgr.requestTranscription(KEY, true);
     check('the next window starts at the confirmed segment\'s end', Math.abs((s.submitted.at(-1) ?? 0) - 4) < 0.01, s.submitted);
+  }
+
+  console.log('a cut-off word at the window tail is kept for the next decode');
+  {
+    const s = setup();
+    s.speak(3);
+    await s.mgr.requestTranscription(KEY, true);
+    s.mgr.handleTranscriptionResult(KEY, TEXT, 2.2, SEGS);
+    s.roomTone(0.5);
+    s.speak(0.5); // new speech at window boundary
+    await s.mgr.requestTranscription(KEY, true);
+    s.mgr.handleTranscriptionResult(KEY, TEXT, 2.2, SEGS);
+    check('first sentence confirmed once', s.confirmed.join(' | ') === TEXT, s.confirmed);
+    s.speak(1.5);
+    await s.mgr.requestTranscription(KEY, true);
+    check('the cut-off tail speech is carried into the next window', (s.submitted.at(-1) ?? 0) >= 1.9, s.submitted);
   }
 
   if (failures) { console.error(`\n❌ ${failures} check(s) failed`); process.exit(1); }

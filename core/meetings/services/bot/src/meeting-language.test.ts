@@ -25,9 +25,19 @@ const check = (name: string, ok: boolean, got = '') => { if (!ok) failed++; cons
   check('80 words: short windows get the leader', m.forWindow(pcm(2)) === 'nl', String(m.forWindow(pcm(2))));
   check('80 words: long windows still go without a language', m.forWindow(pcm(5)) === undefined);
   m.count(pcm(5), { text: words(80), language: 'nl', language_probability: 0.95 });
-  check('160 words: settled, long windows carry it too', m.forWindow(pcm(5)) === 'nl', String(m.forWindow(pcm(5))));
+  check('135 nl words (below 150 leader words): still unsettled', m.forWindow(pcm(5)) === undefined, String(m.forWindow(pcm(5))));
+  m.count(pcm(5), { text: words(20), language: 'nl', language_probability: 0.95 });
+  check('155 nl words (>=150 and >=70%): settled, long windows carry it too', m.forWindow(pcm(5)) === 'nl', String(m.forWindow(pcm(5))));
   m.count(pcm(5), { text: words(500), language: 'en', language_probability: 0.99 });
   check('settled: later detections no longer count', m.forWindow(pcm(5)) === 'nl');
+}
+
+{
+  // Opening small talk (80 en) followed by main language (70 nl) must not prematurely lock to en.
+  const m = new MeetingLanguage(() => {});
+  m.count(pcm(5), { text: words(80), language: 'en', language_probability: 0.9 });
+  m.count(pcm(5), { text: words(70), language: 'nl', language_probability: 0.9 });
+  check('80 en + 70 nl: does not lock prematurely', m.forWindow(pcm(5)) === undefined, String(m.forWindow(pcm(5))));
 }
 
 {
