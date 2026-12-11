@@ -64,6 +64,10 @@ export const JOIN_BROWSER_ARGS: readonly string[] = [
   // Start AudioContexts in 'running', not 'suspended' — the capture taps remote participant audio
   // via createMediaStreamSource; without this the worklet never fires and no PCM flows. (L4.)
   "--autoplay-policy=no-user-gesture-required",
+  // AIM-2937: 2048-frame audio buffer (46 ms, default 512 = 11.6 ms). Chrome skips any render step
+  // the page's audio thread misses, so short CPU pauses (VM steal) cut holes in the recording and
+  // every other AudioContext. Rig: 5.5 s/min lost at 30% steal -> 0, no extra CPU.
+  "--audio-buffer-size=2048",
   "--use-file-for-fake-video-capture=/dev/null",
   "--disable-blink-features=AutomationControlled",
   "--disable-features=VizDisplayCompositor",
