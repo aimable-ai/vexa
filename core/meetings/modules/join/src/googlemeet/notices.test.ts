@@ -66,7 +66,7 @@ console.log('\nMeet in-call notices');
 {
   const doc = mount(`<body>${CALL}
     <div role="dialog" data-offscreen><h2>Others may see your video differently</h2><button data-id="ack">Got it</button></div>
-    <div role="alertdialog"><p>Captions are on</p><button data-id="dismiss">Dismiss</button></div></body>`);
+    <div role="dialog"><p>Captions are on</p><button data-id="dismiss">Dismiss</button></div></body>`);
   const count = clicks(doc);
   clickGoogleNoticeAcks(googleNoticeAckLabels);
   assert(count['ack'] === 0, 'skips a notice that is not on screen');
