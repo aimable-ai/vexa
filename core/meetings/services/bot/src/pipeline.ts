@@ -565,7 +565,7 @@ export function createTranscribe(inv: Invocation, participantNames?: () => strin
     if (cohere) {
       const lang = language ?? meeting?.forWindow(pcm);
       const result = await client.transcribe(pcm, lang, undefined, hint);
-      if (meeting && !lang) meeting.count(result);
+      if (meeting && !lang) meeting.count(pcm, result);
       return result;
     }
     const full = [hint, prompt].filter(Boolean).join(' ') || undefined;

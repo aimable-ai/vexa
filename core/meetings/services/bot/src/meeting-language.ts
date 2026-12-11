@@ -32,8 +32,10 @@ export class MeetingLanguage {
     return pcm.length >= MIN_SEC * SAMPLE_RATE ? undefined : this.leader;
   }
 
-  /** The decode of a window sent without a language: its words count for the language Cohere detected. */
-  count(r: Pick<TranscriptionResult, 'text' | 'language' | 'language_probability'>): void {
+  /** The decode of a window sent without a language: a long window's words count for the language Cohere
+   *  detected (short windows detect unreliably). */
+  count(pcm: Float32Array, r: Pick<TranscriptionResult, 'text' | 'language' | 'language_probability'>): void {
+    if (pcm.length < MIN_SEC * SAMPLE_RATE) return;
     const language = r.language?.toLowerCase() ?? '';
     const words = (r.text ?? '').split(/\s+/).filter(Boolean).length;
     if (this.settled || !COHERE_LANGUAGES.has(language) || (r.language_probability ?? 0) < MIN_PROB || !words) return;

@@ -95,6 +95,13 @@ async function main() {
   }
   {
     const s = setup();
+    s.speak(0.5);       // a cough at speech level, read as a phrase-list word that is no reply
+    s.roomTone(1.5);
+    await s.close('ご視聴ありがとうございました');
+    check('a phrase-list word that is no short reply', s.confirmed.length === 0, s.confirmed);
+  }
+  {
+    const s = setup();
     s.roomTone(2.25);   // a click or breath opened the turn: above the silence gate, no speech level
     await s.close('Yeah.');
     check('"Yeah." on a short turn without speech-level audio', s.confirmed.length === 0, s.confirmed);
