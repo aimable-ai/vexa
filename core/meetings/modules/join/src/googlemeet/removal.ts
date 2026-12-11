@@ -1,6 +1,7 @@
 import { Page } from "playwright";
 import { log } from "../_host";
 import { googleRemovalIndicators } from "./selectors";
+import { dismissGoogleNotices } from "./notices";
 
 // Function to check if bot has been removed from the meeting
 export async function checkForGoogleRemoval(page: Page): Promise<boolean> {
@@ -33,6 +34,7 @@ export function startGoogleRemovalMonitor(page: Page, onRemoval?: () => void | P
   const removalCheckInterval = setInterval(async () => {
     try {
       const isRemoved = await checkForGoogleRemoval(page);
+      if (!isRemoved) await dismissGoogleNotices(page);
       if (isRemoved && !removalDetected) {
         removalDetected = true; // Prevent duplicate detection
         log("🚨 Google Meet removal detected from Node.js side. Initiating graceful shutdown...");
