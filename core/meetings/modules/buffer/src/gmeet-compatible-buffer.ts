@@ -41,6 +41,8 @@ interface SpeakerBuffer {
   totalSamples: number;
   /** Samples already confirmed and emitted — next submission starts here */
   confirmedSamples: number;
+  /** Length (from confirmedSamples) of the window last sent to Whisper — the audio its result reads. */
+  submittedSamples: number;
   /**
    * The buffer's manual replay seam must preserve GMeet's per-stream timer semantics: the first
    * ordinary Whisper call is not due until one submit interval after the stream is created, and
@@ -208,6 +210,7 @@ export class GmeetCompatibleBuffer {
       chunks: [],
       totalSamples: 0,
       confirmedSamples: 0,
+      submittedSamples: 0,
       nextManualSubmitAtMs: now + this.submitInterval * 1000,
       lastTranscript: '',
       confirmCount: 0,
@@ -297,15 +300,15 @@ export class GmeetCompatibleBuffer {
    *
    * @param segments - Whisper segments with text and timing. If empty/undefined,
    *                   falls back to full-text confirmation using transcript param.
-   * @param segmentEndSec - end time (seconds) of the last segment Whisper returned,
-   *                        relative to the start of the submitted audio.
+   * @param _segmentEndSec - end of Whisper's last segment. Unused: a full-text confirmation spends
+   *                         the whole submitted window (see below); kept for the shared call shape.
    * @returns true if the result was accepted into the confirmation pipeline;
    *          false if it was discarded (stale generation, or a deferred-close
    *          finalization superseded it). Callers must NOT publish a pending
    *          draft for a rejected result — its text describes audio this
    *          buffer no longer owns.
    */
-  handleTranscriptionResult(speakerId: string, transcript: string, segmentEndSec?: number, segments?: WhisperSegment[], language?: string): boolean {
+  handleTranscriptionResult(speakerId: string, transcript: string, _segmentEndSec?: number, segments?: WhisperSegment[], language?: string): boolean {
     const buffer = this.buffers.get(speakerId);
     if (!buffer) return false;
 
@@ -428,7 +431,7 @@ export class GmeetCompatibleBuffer {
             buffer.lastConfirmedText = seg.text.trim();
           }
           const lastConfirmedSeg = segments[confirmedSegCount - 1];
-          this.advanceOffset(buffer, lastConfirmedSeg.end);
+          this.advanceOffset(buffer, Math.floor(lastConfirmedSeg.end * this.sampleRate));
           buffer.windowStartMs = baseWindowMs + Math.floor(lastConfirmedSeg.end * 1000);
           if (this.publishTrailingDraftAfterPrefix && this.onSegmentPending) {
             const trailingText = segments.slice(confirmedSegCount)
@@ -465,9 +468,12 @@ export class GmeetCompatibleBuffer {
     }
 
     if (buffer.confirmCount >= this.confirmThreshold) {
-      // CONFIRMED — emit and advance offset to Whisper's segment boundary.
+      // CONFIRMED — the text held while the window grew, so it is the reading of the WHOLE submitted
+      // window: advance past all of it. Whisper's last segment often ends before the window does
+      // (late words, trailing room tone); that rest is already in this text, and decoding it again
+      // re-publishes the turn's last words or a stock phrase over the room tone.
       this.emitSegment(buffer, trimmed);
-      this.advanceOffset(buffer, segmentEndSec);
+      this.advanceOffset(buffer, buffer.submittedSamples);
     } else if (this.onSegmentPending) {
       // Still forming — emit the whole draft as pending (no per-segment timing here).
       // Remember it (text + the id it went out under) so a turn-close can FINALIZE it
@@ -748,6 +754,7 @@ export class GmeetCompatibleBuffer {
       return false;
     }
 
+    buffer.submittedSamples = unconfirmed;
     buffer.inFlight = true;
     this.submitGeneration.set(buffer.speakerId, buffer.generation);
 
@@ -816,27 +823,16 @@ export class GmeetCompatibleBuffer {
   }
 
   /**
-   * Advance the offset to Whisper's segment boundary. Trim confirmed audio.
-   * The buffer continues — audio after the segment boundary stays for next submission.
+   * Advance the offset past the audio the confirmed text covers. Trim confirmed audio.
+   * The buffer continues — audio after that point stays for the next submission.
    *
-   * @param segmentEndSec - Whisper's last segment end time (seconds relative to
-   *                        submitted audio start). If undefined, trims the full
-   *                        unconfirmed window (fallback, loses boundary context).
+   * @param samples - covered samples from the start of the submitted window: a confirmed
+   *                  word-prefix's last segment end, or the whole window for a full-text match.
    */
-  private advanceOffset(buffer: SpeakerBuffer, segmentEndSec?: number): void {
-    if (segmentEndSec !== undefined) {
-      // Advance to Whisper's segment boundary — preserves audio context
-      // after the boundary for the next submission
-      const samplesToAdvance = Math.floor(segmentEndSec * this.sampleRate);
-      buffer.confirmedSamples += Math.min(samplesToAdvance, this.unconfirmedSamples(buffer));
-
-      // Keep remaining unconfirmed audio — it may contain real speech that
-      // Whisper transcribed but wasn't confirmed yet. It will accumulate with
-      // new audio until long enough for the next submission.
-    } else {
-      // Fallback: trim everything (old behavior, loses boundary words)
-      buffer.confirmedSamples = buffer.totalSamples;
-    }
+  private advanceOffset(buffer: SpeakerBuffer, samples: number): void {
+    // Audio past this point is unconfirmed: words Whisper read but did not confirm yet, or audio
+    // fed while the request was in flight. It accumulates with new audio for the next submission.
+    buffer.confirmedSamples += Math.min(samples, this.unconfirmedSamples(buffer));
 
     // Trim confirmed chunks from the front to free memory
     this.trimBuffer(buffer);
@@ -929,6 +925,7 @@ export class GmeetCompatibleBuffer {
     buffer.chunks = [];
     buffer.totalSamples = 0;
     buffer.confirmedSamples = 0;
+    buffer.submittedSamples = 0;
     buffer.lastTranscript = '';
     buffer.confirmCount = 0;
     buffer.lastWords = [];

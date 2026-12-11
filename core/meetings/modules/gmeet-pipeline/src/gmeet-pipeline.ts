@@ -12,14 +12,15 @@
  * and HELD through the overlap (where per-frame glow would be ambiguous → UNKNOWN).
  *
  * Each (channel, turn) is its OWN SpeakerStreamManager stream with a name FIXED at
- * onset (`ch-<n>:<turn>`). A turn ends on a silence gap OR a confident glow-name
- * CHANGE (overlap rotates a channel mid-stream with no gap), opening a fresh turn —
- * so a stream's name never relabels mid-flight — no async flush/relabel race.
+ * onset (`ch-<n>:<turn>`). A turn ends on a silence gap, a confident glow-name
+ * CHANGE (overlap rotates a channel mid-stream with no gap), or a HANDOVER (another
+ * channel speaks while this one is quiet), opening a fresh turn — so a stream's name
+ * never relabels mid-flight — no async flush/relabel race.
  *
  * CONTRACT BOUNDARY: identity is CARRIED (the glow bound it at capture), never
  * derived. No diarizer, no post-hoc window-match.
  */
-import { SpeakerStreamManager, type SpeakerStreamManagerConfig } from './speaker-streams.js';
+import { SpeakerStreamManager, rms, type SpeakerStreamManagerConfig } from './speaker-streams.js';
 import type { TranscriptionResult } from '@vexa/transcribe-whisper';
 import type { TranscriptSegment, TranscriptSink } from './contracts/transcript-v1.js';
 
@@ -34,6 +35,10 @@ export interface GmeetPipelineOptions {
   config?: SpeakerStreamManagerConfig;
   /** Silence gap (ms) on a channel that ends its turn (→ re-bind on the next onset). Default 1000. */
   onsetGapMs?: number;
+  /** A channel's turn closes when another channel speaks after this one has been quiet this long (ms),
+   *  so a reply between two of a speaker's sentences sits between them. Default 1000: in real meetings
+   *  a speaker who resumes within ~1 s of their own silence is mostly mid-sentence. */
+  handoverQuietMs?: number;
   /** Keep a speaker's turn open when the same glow name continues on another channel within onsetGapMs. */
   hopMerge?: boolean;
   /** Surface a transcribe FAILURE (P18: fail loud + attributable). The pipeline still
@@ -54,16 +59,32 @@ export interface GmeetPipeline {
 
 export interface SpeakerTurn { speaker: string; start: number; end: number }
 
+/** A frame peaking under this is quiet: gmeet-capture's silence gate uses the same level, so such frames
+ *  arrive only as the room tone it keeps after a speaker's last loud chunk (hangoverMs, 1.5 s). */
+const QUIET_PEAK = 0.005;
+/** A frame at this RMS is someone speaking — well above room tone, so a click or hiss on another
+ *  channel does not close a turn. */
+const SPEECH_RMS = 0.01;
+const peakOf = (pcm: Float32Array): number => {
+  let m = 0;
+  for (let i = 0; i < pcm.length; i++) { const a = Math.abs(pcm[i]); if (a > m) m = a; }
+  return m;
+};
+
 export function createGmeetPipeline(opts: GmeetPipelineOptions): GmeetPipeline {
   const UNKNOWN = opts.unknownLabel ?? 'Speaker';
   const ONSET_GAP = opts.onsetGapMs ?? 1000;
+  const HANDOVER_QUIET = opts.handoverQuietMs ?? 1000;
   const HOP_MERGE = opts.hopMerge ?? (process.env.BOT_GMEET_HOP_MERGE !== '0');
   const mgr = new SpeakerStreamManager(opts.config);
   const inflight = new Set<Promise<void>>();
   // Per channel: the CURRENT turn's stream key, bound name, last-audio time. Hop-merge can map one
   // turn from several channels, so turn numbers live in their own per-channel counter: keys never repeat.
-  const chan = new Map<number, { key: string; name: string; startMs: number; lastMs: number }>();
+  // loudMs: the turn's last frame above QUIET_PEAK — its speaker's last sound, not the capture's room tone.
+  const chan = new Map<number, { key: string; name: string; startMs: number; lastMs: number; loudMs: number }>();
   const turnCount = new Map<number, number>();
+  /** Channels whose turn closed on a handover: their room tone is dropped until they speak again. */
+  const handedOver = new Set<number>();
   const usedElsewhere = (channel: number, st: object) => [...chan.entries()].some(([c, o]) => c !== channel && o === st);
   const turns: SpeakerTurn[] = [];
   const recordTurn = (st: { name: string; startMs: number; lastMs: number }) => {
@@ -124,9 +145,31 @@ export function createGmeetPipeline(opts: GmeetPipelineOptions): GmeetPipeline {
     const t = setTimeout(() => mgr.removeSpeaker(key), 12000);
     (t as { unref?: () => void }).unref?.();   // don't keep the process alive for cleanup
   };
+  // HANDOVER: `channel` speaks while another channel's speaker has been quiet HANDOVER_QUIET — they
+  // finished, so close their turn now. The capture keeps feeding their room tone for 1.5 s, which
+  // hides a pause of up to 2.5 s from the silence gap: without this, their next words after a reply
+  // ("Yes.") land in the same turn, whose segment then starts before the reply. Speech over speech
+  // (overlap, a backchannel while they talk) never closes a turn: their loudMs stays recent.
+  const handOver = (channel: number, tsMs: number) => {
+    const own = chan.get(channel);
+    const closing = new Set<{ key: string; name: string; startMs: number; lastMs: number; loudMs: number }>();
+    for (const [c, o] of chan) {
+      if (c === channel || o === own || tsMs - o.loudMs < HANDOVER_QUIET) continue;
+      chan.delete(c);
+      handedOver.add(c);
+      closing.add(o);
+    }
+    for (const o of closing) closeTurn(o);
+  };
 
   return {
     feedAudio: (channel, glowName, pcm, tsMs) => {
+      const loud = peakOf(pcm) > QUIET_PEAK;
+      if (loud && rms(pcm) >= SPEECH_RMS) handOver(channel, tsMs);
+      if (handedOver.has(channel)) {
+        if (!loud) return;               // the closed turn's room tone: the next turn opens on speech
+        handedOver.delete(channel);
+      }
       let st = chan.get(channel);
       // A channel-turn ends on EITHER a silence gap OR a confident glow-name CHANGE.
       // The glow-change case is the one overlap breaks: a channel rotates to a new
@@ -146,6 +189,7 @@ export function createGmeetPipeline(opts: GmeetPipelineOptions): GmeetPipeline {
             st = cont[1];
             chan.set(channel, st);
             st.lastMs = tsMs;
+            if (loud) st.loudMs = tsMs;
             mgr.feedAudio(st.key, pcm, tsMs);
             return;
           }
@@ -156,7 +200,7 @@ export function createGmeetPipeline(opts: GmeetPipelineOptions): GmeetPipeline {
         const turn = (turnCount.get(channel) ?? 0) + 1;
         turnCount.set(channel, turn);
         const key = `ch-${channel}:${turn}`;
-        st = { key, name: glowName || UNKNOWN, startMs: tsMs, lastMs: tsMs };
+        st = { key, name: glowName || UNKNOWN, startMs: tsMs, lastMs: tsMs, loudMs: tsMs };
         chan.set(channel, st);
         mgr.addSpeaker(key, st.name);
       } else if (st.name === UNKNOWN && glowName) {
@@ -166,6 +210,7 @@ export function createGmeetPipeline(opts: GmeetPipelineOptions): GmeetPipeline {
         mgr.updateSpeakerName(st.key, glowName);
       }
       st.lastMs = tsMs;
+      if (loud) st.loudMs = tsMs;
       mgr.feedAudio(st.key, pcm, tsMs);
     },
     flush: async () => { for (const st of chan.values()) await mgr.flushSpeaker(st.key, true); await settle(); },

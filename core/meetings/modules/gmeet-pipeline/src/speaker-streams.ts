@@ -28,6 +28,8 @@ interface SpeakerBuffer {
   totalSamples: number;
   /** Samples already confirmed and emitted — next submission starts here */
   confirmedSamples: number;
+  /** Length (from confirmedSamples) of the window last sent to Whisper — the audio its result reads. */
+  submittedSamples: number;
   lastTranscript: string;
   confirmCount: number;
   /** Word-level prefix confirmation: words from previous Whisper submission */
@@ -71,6 +73,15 @@ interface SpeakerBuffer {
 
 /** Turn-close remnants shorter than this (and never transcribed) are dropped, not submitted. */
 const MIN_FLUSH_AUDIO_SEC = 0.5;
+/** A stream's whole first turn up to this long is a short reply: about a second of speech plus the
+ *  room tone the capture keeps after the last loud frame (1.5 s). */
+const SHORT_REPLY_MAX_SEC = 3;
+/** A short reply's final decode of at most this many words is published even when the phrase list
+ *  calls it junk ("Yeah.", "Thank you."). Longer stock phrases ("Dank u wel.") stay filtered. */
+const SHORT_REPLY_MAX_WORDS = 2;
+/** A short reply holds speech-level audio: its loudest 100 ms block reaches this RMS. Breath, clicks
+ *  and room tone open a turn on a single loud peak but stay below it. */
+const SHORT_REPLY_MIN_RMS = 0.02;
 
 export interface SpeakerStreamManagerConfig {
   /** Minimum unconfirmed audio before submission (seconds). Default: 2 */
@@ -148,6 +159,7 @@ export class SpeakerStreamManager {
       chunks: [],
       totalSamples: 0,
       confirmedSamples: 0,
+      submittedSamples: 0,
       lastTranscript: '',
       confirmCount: 0,
       lastWords: [],
@@ -240,15 +252,15 @@ export class SpeakerStreamManager {
    *
    * @param segments - Whisper segments with text and timing. If empty/undefined,
    *                   falls back to full-text confirmation using transcript param.
-   * @param segmentEndSec - end time (seconds) of the last segment Whisper returned,
-   *                        relative to the start of the submitted audio.
+   * @param _segmentEndSec - end of Whisper's last segment. Unused: a full-text confirmation spends
+   *                         the whole submitted window (see below); kept for the shared call shape.
    * @returns true if the result was accepted into the confirmation pipeline;
    *          false if it was discarded (stale generation, or a deferred-close
    *          finalization superseded it). Callers must NOT publish a pending
    *          draft for a rejected result — its text describes audio this
    *          buffer no longer owns.
    */
-  handleTranscriptionResult(speakerId: string, transcript: string, segmentEndSec?: number, segments?: WhisperSegment[], language?: string): boolean {
+  handleTranscriptionResult(speakerId: string, transcript: string, _segmentEndSec?: number, segments?: WhisperSegment[], language?: string): boolean {
     const buffer = this.buffers.get(speakerId);
     if (!buffer) {
       if (transcript.trim()) log(`[SpeakerStreams] Transcript for removed stream "${speakerId}" dropped: "${transcript.trim().slice(0, 60)}"`, 'warn');
@@ -297,9 +309,10 @@ export class SpeakerStreamManager {
     }
 
     const trimmed = transcript.trim();
+    const shortReply = buffer.idleSubmitted && this.isShortReply(buffer, trimmed);
 
     // Hallucination filter — drop known junk before it enters the confirmation pipeline
-    if (isHallucination(trimmed)) {
+    if (!shortReply && isHallucination(trimmed)) {
       log(`[SpeakerStreams] [FILTERED] Hallucination for "${buffer.speakerName}": "${trimmed.substring(0, 60)}"`);
       if (buffer.idleSubmitted) {
         // The FINAL submit hallucinated, but earlier pending text was clean —
@@ -312,7 +325,7 @@ export class SpeakerStreamManager {
 
     // Idle/flush submit — emit immediately, this is the last chance
     if (buffer.idleSubmitted) {
-      this.emitSegment(buffer, trimmed);
+      this.emitSegment(buffer, trimmed, shortReply);
       this.fullReset(buffer);
       return true;
     }
@@ -378,7 +391,7 @@ export class SpeakerStreamManager {
           // The window's draft is superseded: withdraw it unless the first confirmed segment took its id.
           this.clearStaleDraft(buffer, firstEmittedMs);
           const lastConfirmedSeg = segments[confirmedSegCount - 1];
-          this.advanceOffset(buffer, lastConfirmedSeg.end);
+          this.advanceOffset(buffer, Math.floor(lastConfirmedSeg.end * this.sampleRate));
           buffer.windowStartMs = baseWindowMs + Math.floor(lastConfirmedSeg.end * 1000);
           return true;
         }
@@ -397,9 +410,12 @@ export class SpeakerStreamManager {
     }
 
     if (buffer.confirmCount >= this.confirmThreshold) {
-      // CONFIRMED — emit and advance offset to Whisper's segment boundary.
+      // CONFIRMED — the text held while the window grew, so it is the reading of the WHOLE submitted
+      // window: advance past all of it. Whisper's last segment often ends before the window does
+      // (late words, the capture's trailing room tone); that rest is already in this text, and
+      // decoding it again re-publishes the turn's last words or a stock phrase over the room tone.
       this.emitSegment(buffer, trimmed);
-      this.advanceOffset(buffer, segmentEndSec);
+      this.advanceOffset(buffer, buffer.submittedSamples);
     } else if (this.onSegmentPending) {
       // Still forming — emit the whole draft as pending (no per-segment timing here).
       // Remember it (text + the id it went out under) so a turn-close can FINALIZE it
@@ -583,6 +599,35 @@ export class SpeakerStreamManager {
     }
   }
 
+  /**
+   * The final decode of a stream's whole short first turn, read as a word or two ("Yeah.",
+   * "Thank you."). Said between other people's turns, such a reply is a channel-turn of its own;
+   * with speech-level audio in it, its short text is speech, not the stock phrase Whisper puts on
+   * near-silence or on the clipped remnant of a longer turn (those have emitted or advanced).
+   */
+  private isShortReply(buffer: SpeakerBuffer, text: string): boolean {
+    return buffer.sequenceNumber === 0
+      && buffer.windowStartMs === buffer.bufferStartMs
+      && buffer.submittedSamples >= MIN_FLUSH_AUDIO_SEC * this.sampleRate
+      && buffer.submittedSamples <= SHORT_REPLY_MAX_SEC * this.sampleRate
+      && text.split(/\s+/).length <= SHORT_REPLY_MAX_WORDS
+      && this.loudestBlockRms(buffer.chunks) >= SHORT_REPLY_MIN_RMS;
+  }
+
+  /** RMS of the loudest 100 ms block across the chunks. */
+  private loudestBlockRms(chunks: Float32Array[]): number {
+    const block = Math.floor(this.sampleRate / 10);
+    let best = 0, sum = 0, n = 0;
+    for (const chunk of chunks) {
+      for (let i = 0; i < chunk.length; i++) {
+        sum += chunk[i] * chunk[i];
+        if (++n === block) { best = Math.max(best, sum / n); sum = 0; n = 0; }
+      }
+    }
+    if (n > 0) best = Math.max(best, sum / n);
+    return Math.sqrt(best);
+  }
+
   private unconfirmedSamples(buffer: SpeakerBuffer): number {
     return buffer.totalSamples - buffer.confirmedSamples;
   }
@@ -674,6 +719,7 @@ export class SpeakerStreamManager {
       return;
     }
 
+    buffer.submittedSamples = unconfirmed;
     buffer.inFlight = true;
     this.submitGeneration.set(buffer.speakerId, buffer.generation);
 
@@ -689,10 +735,11 @@ export class SpeakerStreamManager {
 
   /**
    * Emit a confirmed segment. Does NOT reset the buffer — just publishes.
+   * @param shortReply - the text is a short reply's final decode (isShortReply): skip the phrase list.
    */
-  private emitSegment(buffer: SpeakerBuffer, text: string): void {
+  private emitSegment(buffer: SpeakerBuffer, text: string, shortReply = false): void {
     if (!text || !this.onSegmentConfirmed) return;
-    if (isHallucination(text)) {
+    if (!shortReply && isHallucination(text)) {
       log(`[SpeakerStreams] [FILTERED] Hallucination in emit for "${buffer.speakerName}": "${text.substring(0, 60)}"`);
       return;
     }
@@ -736,27 +783,16 @@ export class SpeakerStreamManager {
   }
 
   /**
-   * Advance the offset to Whisper's segment boundary. Trim confirmed audio.
-   * The buffer continues — audio after the segment boundary stays for next submission.
+   * Advance the offset past the audio the confirmed text covers. Trim confirmed audio.
+   * The buffer continues — audio after that point stays for the next submission.
    *
-   * @param segmentEndSec - Whisper's last segment end time (seconds relative to
-   *                        submitted audio start). If undefined, trims the full
-   *                        unconfirmed window (fallback, loses boundary context).
+   * @param samples - covered samples from the start of the submitted window: a confirmed
+   *                  word-prefix's last segment end, or the whole window for a full-text match.
    */
-  private advanceOffset(buffer: SpeakerBuffer, segmentEndSec?: number): void {
-    if (segmentEndSec !== undefined) {
-      // Advance to Whisper's segment boundary — preserves audio context
-      // after the boundary for the next submission
-      const samplesToAdvance = Math.floor(segmentEndSec * this.sampleRate);
-      buffer.confirmedSamples += Math.min(samplesToAdvance, this.unconfirmedSamples(buffer));
-
-      // Keep remaining unconfirmed audio — it may contain real speech that
-      // Whisper transcribed but wasn't confirmed yet. It will accumulate with
-      // new audio until long enough for the next submission.
-    } else {
-      // Fallback: trim everything (old behavior, loses boundary words)
-      buffer.confirmedSamples = buffer.totalSamples;
-    }
+  private advanceOffset(buffer: SpeakerBuffer, samples: number): void {
+    // Audio past this point is unconfirmed: words Whisper read but did not confirm yet, or audio
+    // fed while the request was in flight. It accumulates with new audio for the next submission.
+    buffer.confirmedSamples += Math.min(samples, this.unconfirmedSamples(buffer));
 
     // Trim confirmed chunks from the front to free memory. The window start moves with the
     // audio actually trimmed — on the buffer's gapless AUDIO timeline, not to Date.now(): the
@@ -853,6 +889,7 @@ export class SpeakerStreamManager {
     buffer.chunks = [];
     buffer.totalSamples = 0;
     buffer.confirmedSamples = 0;
+    buffer.submittedSamples = 0;
     buffer.lastTranscript = '';
     buffer.confirmCount = 0;
     buffer.lastWords = [];

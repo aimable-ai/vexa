@@ -40,6 +40,7 @@ import {
 import { TranscriptionClient, type TranscriptionResult } from '@vexa/transcribe-whisper';
 import { VoxtralTranscriber, Reson8Transcriber, LiveSpeakerStreams, type VoxtralTranscriberConfig } from '@vexa/stt-live';
 import { teamsLiveTranscriberFactory, type TeamsLiveSegment } from './teams-live.js';
+import { MeetingLanguage } from './meeting-language.js';
 import { isMixedLanePlatform, type Invocation, type Platform } from './config.js';
 import { bareName } from './speaker-ids.js';
 import type { TranscriptSegment } from './contracts.js';
@@ -556,10 +557,17 @@ export function createTranscribe(inv: Invocation, participantNames?: () => strin
   // follow, the lane's continuity context comes last.
   const bias = inv.initialPrompt?.trim() || undefined;
   const cohere = inv.transcriptionModel === 'cohere-live';
+  // Cohere decodes in the language it is told; a meeting without one gets it from Cohere's own detections.
+  const meeting = cohere && !language ? new MeetingLanguage() : null;
   return async (pcm, prompt) => {
     const hint = [bias, participantHint(participantNames?.() ?? [])].filter(Boolean).join(', ') || undefined;
     // Cohere takes no prompt (so it cannot echo one): it gets the hint words to check names against the audio
-    if (cohere) return client.transcribe(pcm, language, undefined, hint);
+    if (cohere) {
+      const lang = language ?? meeting?.forWindow(pcm);
+      const result = await client.transcribe(pcm, lang, undefined, hint);
+      if (meeting && !lang) meeting.count(result);
+      return result;
+    }
     const full = [hint, prompt].filter(Boolean).join(' ') || undefined;
     const result = await client.transcribe(pcm, language, full);
     if (!isPromptEcho(result.text, full, hint)) return result;
