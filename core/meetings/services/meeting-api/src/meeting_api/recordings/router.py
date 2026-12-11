@@ -117,9 +117,10 @@ async def _storage_get_range(storage: Storage, key: str, start: int, end: int) -
 _STREAM_SLICE_BYTES = 8 << 20
 
 
-async def _iter_storage_slices(storage: Storage, key: str, total: int):
-    for start in range(0, total, _STREAM_SLICE_BYTES):
-        yield await storage.get_range(key, start, min(start + _STREAM_SLICE_BYTES, total) - 1)
+async def _iter_storage_slices(storage: Storage, key: str, start: int, stop: int):
+    """Bytes ``[start, stop)`` of ``key``, one slice at a time."""
+    for offset in range(start, stop, _STREAM_SLICE_BYTES):
+        yield await storage.get_range(key, offset, min(offset + _STREAM_SLICE_BYTES, stop) - 1)
 
 
 def build_router(
@@ -341,11 +342,17 @@ def build_router(
             total = len(full_body)
 
         rng = _parse_range(range_header, total)  # may raise 416
-        if rng is None and full_body is None and getattr(storage, "get_range", None) is not None:
+        if full_body is None and getattr(storage, "get_range", None) is not None:
+            # A browser asks for ``bytes=0-`` (the whole file) too, so ranges stream the same way.
+            start, end = rng if rng is not None else (0, total - 1)
+            headers = {"Accept-Ranges": "bytes", "Content-Length": str(end - start + 1)}
+            if rng is not None:
+                headers["Content-Range"] = f"bytes {start}-{end}/{total}"
             return StreamingResponse(
-                _iter_storage_slices(storage, storage_path, total),
+                _iter_storage_slices(storage, storage_path, start, end + 1),
+                status_code=206 if rng is not None else 200,
                 media_type=content_type,
-                headers={"Accept-Ranges": "bytes", "Content-Length": str(total)},
+                headers=headers,
             )
         if rng is None:
             data = full_body if full_body is not None else await storage.get(storage_path)

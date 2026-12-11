@@ -229,14 +229,19 @@ _PART_FETCH_CONCURRENCY = 8
 
 
 async def _get_parts(storage: Storage, keys: list[str]) -> list[bytes]:
-    """Fetch the parts in parallel (bounded), in ``keys`` order."""
+    """Fetch the parts in parallel (bounded), in ``keys`` order; one failed fetch cancels the rest."""
     sem = asyncio.Semaphore(_PART_FETCH_CONCURRENCY)
 
     async def one(key: str) -> bytes:
         async with sem:
             return await storage.get(key)
 
-    return list(await asyncio.gather(*(one(k) for k in keys)))
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(one(k)) for k in keys]
+    except ExceptionGroup as failed:
+        raise failed.exceptions[0]
+    return [t.result() for t in tasks]
 
 
 async def finalize_master(
