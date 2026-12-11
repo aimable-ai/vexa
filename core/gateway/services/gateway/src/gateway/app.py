@@ -90,6 +90,10 @@ _DEFAULT_MCP_URL = "http://mcp:8010"
 # request; drop it at the edge and the session can never be bound. Passed through on BOTH legs.
 _MCP_HEADERS = ("mcp-session-id", "mcp-protocol-version")
 
+# Response headers a recording byte stream needs end to end: length and range for <video> seeking and
+# for a client checking it got the whole file.
+_MEDIA_HEADERS = ("content-length", "content-range", "accept-ranges", "content-disposition")
+
 
 # Path params reach a handler URL-DECODED (Starlette resolves %3F/%23/%2E before the route sees
 # them), so interpolating one raw into a downstream URL lets a caller graft a query string, a
@@ -419,10 +423,13 @@ def create_app(
         return await _forward("GET", _meeting(f"/recordings/{recording_id}/master"), request)
 
     # The master byte stream the recording player loads (the master metadata's raw_url points here).
+    # Relayed as a stream, not buffered: an hour of video is ~100 MB, and meeting-api answers only once
+    # the master is assembled, which can outlast the buffered forward's 30 s read timeout.
     @app.get("/recordings/{recording_id}/media/{media_file_id}/raw")
     async def get_recording_media_raw(recording_id: int, media_file_id: int, request: Request):
-        return await _forward(
-            "GET", _meeting(f"/recordings/{recording_id}/media/{media_file_id}/raw"), request
+        return await _forward_stream_verbatim(
+            "GET", _meeting(f"/recordings/{recording_id}/media/{media_file_id}/raw"), request,
+            relay_headers=_MEDIA_HEADERS,
         )
 
     # native download alias (#579 C3): the sealed api.v1 media-download path a 0.10 client calls.
@@ -430,8 +437,9 @@ def create_app(
     # to it so recording playback no longer 404s. Forwarded verbatim (Range headers preserved).
     @app.get("/recordings/{recording_id}/media/{media_file_id}/download")
     async def get_recording_media_download(recording_id: int, media_file_id: int, request: Request):
-        return await _forward(
-            "GET", _meeting(f"/recordings/{recording_id}/media/{media_file_id}/raw"), request
+        return await _forward_stream_verbatim(
+            "GET", _meeting(f"/recordings/{recording_id}/media/{media_file_id}/raw"), request,
+            relay_headers=_MEDIA_HEADERS,
         )
 
     @app.get("/meetings")
@@ -637,7 +645,8 @@ def create_app(
     # after a head is in hand does the body iterator take over; the exit stack keeps the downstream
     # stream open for its life and closes it when the client goes away.
     async def _forward_stream_verbatim(
-        method: str, url: str, request: Request, *, api_key: Optional[str] = None
+        method: str, url: str, request: Request, *, api_key: Optional[str] = None,
+        relay_headers: tuple = _MCP_HEADERS,
     ) -> Response:
         headers, error = await _authorize(method, request, api_key=api_key)
         if error is not None:
@@ -674,7 +683,7 @@ def create_app(
 
         up_headers = upstream.headers
         media_type = up_headers.get("content-type") or "application/json"
-        relayed = {k: up_headers[k] for k in _MCP_HEADERS if k in up_headers}
+        relayed = {k: up_headers[k] for k in relay_headers if k in up_headers}
         # Never let an intermediary buffer a relayed stream into uselessness.
         relayed.setdefault("Cache-Control", "no-cache")
         relayed.setdefault("X-Accel-Buffering", "no")
