@@ -34,7 +34,7 @@ curl -m 5 http://<host>:8084/health   # from a host outside the allow-list: must
 |---|---|---|
 | `NAME_BONUS` | 10 | Higher finds more names but invents more. 10 found more names than 8 with no more false ones on held-out meetings; 15 doubled the false names |
 | `LIVE_FUZZY_MIN` | 0.8 | Sound-alike similarity that proposes a name in live windows. 0.65 finds more names live but adds about one false name per two meetings |
-| `DEFAULT_LANGUAGE` | empty | Used when a request names no language. Empty: Cohere detects it, which is unreliable on windows under 4 s, so set it (e.g. `nl`) when the bot sends none |
+| `DEFAULT_LANGUAGE` | empty | Used when a request names no language. Empty: Cohere detects it via a 1-step decoder pass (`language` + `language_probability` in the response) and reuses Pass 1's language on short Pass-2 stretches; set it (e.g. `nl`) only if a caller sends short live windows without language detection |
 | `GPU_MEMORY_GB` | 7 | Hard cap on this service's GPU memory, so it cannot starve the PII service or Whisper on a shared GPU |
 | `CHUNKS_PER_BATCH` | 4 | Chunks decoded together; lower it if the GPU runs out of memory |
 | `MODEL_REVISION` | `48365bd` | Pinned model revision |
