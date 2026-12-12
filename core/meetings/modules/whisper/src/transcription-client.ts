@@ -54,6 +54,8 @@ export interface TranscriptionClientConfig {
    *  (Groq, vLLM, gateways) need their served name; the bundled unit ignores it (its model is
    *  the unit's own MODEL_SIZE). Default: "whisper-1". */
   model?: string;
+  /** Disable the internal Whisper LanguageLock (e.g. when Cohere uses MeetingLanguage instead). */
+  disableLangLock?: boolean;
 }
 
 /** The STT boundary's FAILURE vocabulary (P5 + P18: an adapter must translate the
@@ -112,6 +114,7 @@ export class TranscriptionClient {
   private maxSpeechDurationSec: number | undefined;
   private minSilenceDurationMs: number | undefined;
   private model: string;
+  private disableLangLock: boolean;
   constructor(config: TranscriptionClientConfig) {
     // Ensure serviceUrl ends with the transcriptions endpoint
     this.serviceUrl = config.serviceUrl.replace(/\/+$/, '');
@@ -130,6 +133,7 @@ export class TranscriptionClient {
       : undefined;
     this.minSilenceDurationMs = config.minSilenceDurationMs;
     this.model = config.model ?? 'whisper-1';
+    this.disableLangLock = config.disableLangLock ?? false;
   }
 
   /**
@@ -317,7 +321,7 @@ export class TranscriptionClient {
       }
       // Words that survived the confidence filter: junk must not count toward or against a lock.
       const nWords = String(text).split(/\s+/).filter(Boolean).length;
-      if (this.langLock.shouldDrop({ detected: String(data.language || ''), prob: langProb, dur, words: nWords }, language) && !known) {
+      if (!this.disableLangLock && this.langLock.shouldDrop({ detected: String(data.language || ''), prob: langProb, dur, words: nWords }, language) && !known) {
         log(`[STT] dropped text: ${clip(data.text)}`);
         return { text: '', language: data.language || 'unknown', language_probability: langProb, duration: dur, segments: [] };
       }
