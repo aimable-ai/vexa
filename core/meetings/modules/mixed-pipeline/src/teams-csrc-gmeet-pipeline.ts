@@ -152,6 +152,8 @@ export class TeamsCsrcGmeetPipeline {
   private readonly channelizer: TeamsCsrcChannelizer;
   private readonly trackNamer: TrackNamer;
   private readonly tracks = new Map<number, TrackState>();
+  /** Monotonic per-CSRC turn counter so idle-closed turns never reuse a previous turn id. */
+  private readonly trackTurns = new Map<number, number>();
   private readonly sourceToCsrc = new Map<string, number>();
   private readonly inflight = new Set<Promise<void>>();
   private readonly closing = new Set<Promise<void>>();
@@ -309,6 +311,7 @@ export class TeamsCsrcGmeetPipeline {
   feedMixedAudio(pcm: Float32Array, tsMs: number): void {
     this.channelizer.feedAudio(pcm, tsMs);
     this.trackNamer.tick(tsMs + pcm.length / 16_000 * 1000);
+    this.closeIdleTurns(tsMs);
     this.promoteTimedOutDrafts(tsMs);
   }
 
@@ -386,7 +389,8 @@ export class TeamsCsrcGmeetPipeline {
     let state = this.tracks.get(csrc);
     if (!state || tsMs - state.lastAudioMs > this.onsetGapMs) {
       if (state) this.closeTurn(state.key);
-      const turn = (state?.turn ?? 0) + 1;
+      const turn = (this.trackTurns.get(csrc) ?? 0) + 1;
+      this.trackTurns.set(csrc, turn);
       const key = `csrc-${csrc}:${turn}`;
       state = { key, turn, lastAudioMs: tsMs };
       this.tracks.set(csrc, state);
@@ -397,6 +401,17 @@ export class TeamsCsrcGmeetPipeline {
     state.lastAudioMs = tsMs;
     this.sourceLastAudioMs.set(state.key, tsMs + pcm.length / 16_000 * 1000);
     this.manager.feedAudio(state.key, pcm, tsMs);
+  }
+
+  /** Flush any CSRC lane that has been quiet past `onsetGapMs`. Once past that gap, `routeFrame`
+   *  would open a new turn key anyway, so closing promptly lets short replies confirm in ~1 s
+   *  instead of waiting for `persistTimeoutMs` or the speaker's next turn. */
+  private closeIdleTurns(tsMs: number): void {
+    for (const [csrc, state] of this.tracks) {
+      if (tsMs - state.lastAudioMs <= this.onsetGapMs) continue;
+      this.tracks.delete(csrc);
+      this.closeTurn(state.key);
+    }
   }
 
   private closeTurn(sourceKey: string): void {

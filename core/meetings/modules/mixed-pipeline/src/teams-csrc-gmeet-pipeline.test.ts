@@ -316,5 +316,50 @@ await contestedPipeline.dispose();
     JSON.stringify(leakPipeline.health()));
 }
 
+// ── short reply closes and confirms promptly after onsetGapMs of silence without waiting for a next turn ──
+{
+  let idleNow = 0;
+  let idleCalls = 0;
+  const idleRows: TeamsCsrcTranscriptSegment[] = [];
+  const idlePipeline = new TeamsCsrcGmeetPipeline({
+    lookbackMs: 0,
+    flickerHoldMs: 0,
+    onsetGapMs: 1000,
+    buffer: { scheduleSubmissions: false, now: () => idleNow, silenceRmsThreshold: 0 },
+    onSegment: (segment) => { if (segment.completed && segment.text.trim()) idleRows.push(segment); },
+    transcribe: async () => {
+      idleCalls++;
+      const text = idleCalls === 1 ? 'Ja, doe ik.' : 'Later opmerking.';
+      return { text, language: 'nl', duration: 1, segments: [{ text, start: 0, end: 1 } as any] };
+    },
+  });
+  idlePipeline.recordTransportEvent({ csrc: 840, active: true, tMs: 0 });
+  idlePipeline.feedMixedAudio(new Float32Array(8000).fill(0.1), 0);
+  idlePipeline.feedMixedAudio(new Float32Array(8000).fill(0.1), 500);
+  idlePipeline.recordTransportEvent({ csrc: 840, active: false, tMs: 1000 });
+  // Meeting audio continues (silence or another speaker) past onsetGapMs.
+  idleNow = 1600;
+  idlePipeline.feedMixedAudio(new Float32Array(8000).fill(0), 1600);
+  await new Promise((r) => setTimeout(r, 20));
+  check('short reply flushes and confirms after onsetGapMs without waiting for speaker to talk again',
+    idleRows.some((row) => row.csrc === 840 && row.text === 'Ja, doe ik.' && row.sourceKey === 'csrc-840:1'),
+    JSON.stringify(idleRows));
+  check('idle-closed short turn releases its window source promptly',
+    idlePipeline.health().openSources === 0,
+    JSON.stringify(idlePipeline.health()));
+  // When the same CSRC speaks again later, its turn number increments cleanly (no segmentId collision).
+  idleNow = 4000;
+  idlePipeline.recordTransportEvent({ csrc: 840, active: true, tMs: 4000 });
+  idlePipeline.feedMixedAudio(new Float32Array(8000).fill(0.1), 4000);
+  idlePipeline.recordTransportEvent({ csrc: 840, active: false, tMs: 4500 });
+  idleNow = 5600;
+  idlePipeline.feedMixedAudio(new Float32Array(8000).fill(0), 5600);
+  await new Promise((r) => setTimeout(r, 20));
+  check('subsequent turn on the same CSRC advances turn id after an idle close',
+    idleRows.some((row) => row.csrc === 840 && row.text === 'Later opmerking.' && row.sourceKey === 'csrc-840:2'),
+    JSON.stringify(idleRows));
+  await idlePipeline.dispose();
+}
+
 if (failed > 0) process.exit(1);
 console.log('\n✅ Teams CSRC lanes drive the shared GMeet window without Pyannote.');
