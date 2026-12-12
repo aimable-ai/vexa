@@ -72,5 +72,23 @@ const check = (name: string, cond: boolean) => { console.log(`  ${cond ? '✅' :
   check('no bot name → nobody excluded as the bot', noBot.participants().length === 1);
 }
 
+{
+  // Live roster change callback fires once per newly seen non-bot participant.
+  const snapshots: string[][] = [];
+  const ids = createSpeakerIds('Aimable Capture', (list) => snapshots.push(list));
+  ids.recordName('Aimable Capture');
+  ids.recordName('Unknown');
+  check('bot/placeholder names do not trigger onChange', snapshots.length === 0);
+  ids.recordName('Ludger Visser');
+  ids.recordName('Ludger Visser');
+  ids.recordRoster([
+    { id: 'p1', name: 'Marieke' },
+    { id: 'p2', name: 'Joost' },
+  ]);
+  ids.recordRoster([{ id: 'p1', name: 'Marieke' }]);
+  check('onChange fires once for recordName and once batched for new recordRoster entries',
+    JSON.stringify(snapshots) === JSON.stringify([['Ludger Visser'], ['Ludger Visser', 'Marieke', 'Joost']]));
+}
+
 if (failed) { console.error(`\n❌ speaker-ids: ${failed} checks FAILED.`); process.exit(1); }
 console.log('\n✅ speaker-ids: roster → id resolution and segment stamping pass.');
