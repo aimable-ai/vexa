@@ -647,5 +647,38 @@ check('identity suffix normalization keeps its existing semantics without a back
     n.nameFor('414') === null && n.labelFor('414') === 'Speaker A', JSON.stringify(n.stats()));
 }
 
+// ── Uninterrupted monologue > settleMs still earns its name while active ───────────────────────
+{
+  const n = namer({ settleMs: 3000 });
+  n.setTrackActive('840', true, 10_000);
+  // 10 s continuous monologue where tick() advances horizon well past settleMs (3 s) BEFORE active:false.
+  for (let t = 11_000; t <= 20_000; t += 2000) {
+    n.recordHint('Noor', t, false);
+    n.tick(t);
+  }
+  n.setTrackActive('840', false, 20_500);
+  n.tick(25_000);
+  check('an open active track accrues evidence across ticks longer than settleMs before active:false',
+    n.nameFor('840') === 'Noor' && (n.stats().evidence['840']?.Noor ?? 0) >= 8000,
+    JSON.stringify(n.stats()));
+}
+
+// ── Touching active:false → active:true at the exact same timestamp (CSRC receiver slot switch) ─
+{
+  const n = namer({ settleMs: 3000 });
+  n.setTrackActive('912', true, 10_000);
+  n.setTrackActive('912', false, 11_000);
+  n.setTrackActive('912', true, 11_000);
+  for (let t = 12_000; t <= 20_000; t += 2000) {
+    n.recordHint('Joost', t, false);
+    n.tick(t);
+  }
+  n.setTrackActive('912', false, 20_500);
+  n.tick(25_000);
+  check('touching false→true at same timestamp reopens the active span instead of freezing it closed',
+    n.nameFor('912') === 'Joost' && (n.stats().evidence['912']?.Joost ?? 0) >= 7000,
+    JSON.stringify(n.stats()));
+}
+
 if (failed) { console.error(`\n❌ track-namer: ${failed} check(s) FAILED.`); process.exit(1); }
 console.log('\n✅ track-namer: a track is named only from unambiguous, corroborated, exclusively-held evidence — and otherwise keeps a stable letter.');

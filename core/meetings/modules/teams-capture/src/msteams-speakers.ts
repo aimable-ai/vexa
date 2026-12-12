@@ -968,13 +968,20 @@ export function createTeamsSpeakers(opts: TeamsSpeakersOptions): TeamsSpeakers {
       // a near ancestor that was not there on the previous sample. It records
       // WHICH token, so if Teams' real indicator is a class we do not know about,
       // one live meeting names it for us.
+      // Disabled once a level indicator (vdi-occlusion / aria-state) has proved
+      // alive on this page: otherwise Teams toggling an idle Griffel class
+      // (e.g. `___1ikhnuj`) when a speaker STOPS fires bogus SPEAKER_START hints
+      // that block TrackNamer's single-lit-name rule.
       name: 'class-token-delta',
       kind: 'edge',
       test: ({ outline, memory }) => {
         const tokens = classTokensOf(boundedChain(outline));
         const previous = memory.classTokens;
         memory.classTokens = tokens;
-        if (!memory.primed) return { fired: false };
+        if (!memory.primed || primaryIndicatorSeen) {
+          if (primaryIndicatorSeen) memory.edgeFiredAt.delete('class-token-delta');
+          return { fired: false };
+        }
         for (const token of tokens) {
           if (!previous.has(token)) return { fired: true, detail: safeToken(token) };
         }
@@ -982,6 +989,8 @@ export function createTeamsSpeakers(opts: TeamsSpeakersOptions): TeamsSpeakers {
       },
     },
   ];
+
+  let primaryIndicatorSeen = false;
 
   interface Detection {
     isSpeaking: boolean;
@@ -1025,7 +1034,11 @@ export function createTeamsSpeakers(opts: TeamsSpeakersOptions): TeamsSpeakers {
         active = firedAt !== undefined && (at - firedAt) <= indicatorHoldMs;
         activeDetail = active ? memory.edgeDetail.get(candidate.name) : undefined;
       }
-      if (active && !indicator) { indicator = candidate.name; detail = activeDetail; }
+      if (active && !indicator) {
+        indicator = candidate.name;
+        detail = activeDetail;
+        if (candidate.kind === 'level') primaryIndicatorSeen = true;
+      }
     }
     memory.primed = true;
     return { isSpeaking: Boolean(indicator), hasSignal: true, indicator, detail };

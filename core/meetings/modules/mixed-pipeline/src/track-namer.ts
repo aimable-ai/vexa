@@ -367,11 +367,19 @@ export class TrackNamer {
     const spans = this.span(this.trackSpans, trackId);
     const last = spans[spans.length - 1];
     if (active) {
-      if (last && last.end >= tMs) { last.end = Math.max(last.end, tMs); return; }   // already open
-      spans.push({ start: tMs, end: tMs });
+      // Keep the span open (`end: Infinity`) while the transport reports this track active so
+      // `integrate()` credits uninterrupted monologues longer than `settleMs` instead of seeing
+      // a zero-length `{ start: tMs, end: tMs }` interval and discarding the evidence forever.
+      if (last && (last.end === Number.POSITIVE_INFINITY || last.end >= tMs)) {
+        last.end = Number.POSITIVE_INFINITY;
+        return;
+      }
+      spans.push({ start: tMs, end: Number.POSITIVE_INFINITY });
       return;
     }
-    if (last && last.end <= tMs) last.end = tMs;
+    if (last && (last.end === Number.POSITIVE_INFINITY || last.end <= tMs)) {
+      last.end = Math.max(last.start, tMs);
+    }
   }
 
   /** A DOM tile lit (or explicitly went dark). */
@@ -726,7 +734,7 @@ export class TrackNamer {
     const edges = new Set<number>([horizon]);
     const consider = (iv: Interval): void => {
       if (iv.start > this.upTo && iv.start <= horizon) edges.add(iv.start);
-      if (iv.end > this.upTo && iv.end <= horizon) edges.add(iv.end);
+      if (Number.isFinite(iv.end) && iv.end > this.upTo && iv.end <= horizon) edges.add(iv.end);
     };
     for (const list of this.trackSpans.values()) for (const iv of list) consider(iv);
     for (const list of this.nameSpans.values()) for (const iv of list) consider(iv);
