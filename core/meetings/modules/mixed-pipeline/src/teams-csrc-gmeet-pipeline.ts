@@ -590,16 +590,21 @@ export class TeamsCsrcGmeetPipeline {
     return tokens;
   }
 
-  /** Trim 2–6 leading words from a multi-word `nextText`, or a 1-word full ghost (`nextWords.length === 1`
-   *  bounded tightly to the seam), when they repeat the exact suffix of `prevText` across a Teams
-   *  handover catch-up overlap. Requiring k >= 2 for multi-word turns prevents stripping a single
-   *  leading word like "Niet"/"No"/"Ja" and inverting a real overlapping sentence. */
-  private trimHandoverOverlap(prevText: string, nextText: string, allowSingleWordGhost: boolean): string | null {
+  /** Trim 2–6 leading words from a multi-word `nextText`, or a full ghost tightly bounded to the
+   *  previous turn's end (`allowFullRetract`), when they repeat the exact suffix of `prevText` across
+   *  a Teams handover catch-up overlap. `maxWords` scales with the overlap duration so a 100 ms touch
+   *  cannot strip 6 words, and a real echoed reply extending past `prev.endMs` is never retracted. */
+  private trimHandoverOverlap(
+    prevText: string,
+    nextText: string,
+    allowFullRetract: boolean,
+    maxWords: number,
+  ): string | null {
     const prevWords = this.tokenizeWords(prevText);
     const nextWords = this.tokenizeWords(nextText);
     if (prevWords.length === 0 || nextWords.length === 0) return null;
-    const minK = nextWords.length === 1 && allowSingleWordGhost ? 1 : 2;
-    const maxK = Math.min(6, prevWords.length, nextWords.length);
+    const minK = nextWords.length === 1 && allowFullRetract ? 1 : 2;
+    const maxK = Math.min(maxWords, 6, prevWords.length, nextWords.length);
     if (maxK < minK) return null;
     let matched = 0;
     for (let k = maxK; k >= minK; k--) {
@@ -620,7 +625,7 @@ export class TeamsCsrcGmeetPipeline {
       .slice(nextWords[matched - 1].end)
       .replace(/^[\s,.;:!?—–-]+/, '')
       .trim();
-    if (!remainder) return '';
+    if (!remainder) return allowFullRetract ? '' : null;
     const startedUpper = /^\p{Lu}/u.test(nextText.trimStart());
     return startedUpper
       ? remainder.replace(/^\p{L}/u, (ch) => ch.toLocaleUpperCase())
@@ -642,8 +647,10 @@ export class TeamsCsrcGmeetPipeline {
       // where Teams' server-mixed `handoverCatchUpMs` delivers duplicate edge audio to both lanes.
       const overlapMs = prev.endMs - raw.startMs;
       if (prev.startMs >= raw.startMs || overlapMs < 100 || overlapMs > 2000) continue;
-      const allowSingleWordGhost = raw.endMs <= prev.endMs + 400;
-      const trimmed = this.trimHandoverOverlap(prev.text, raw.text, allowSingleWordGhost);
+      const allowFullRetract = raw.endMs <= prev.endMs + 400;
+      // At normal speech (~3–4 words/s), cap trimmed words proportionally to the actual overlap window.
+      const maxWords = Math.min(6, Math.max(1, Math.ceil(overlapMs / 250)));
+      const trimmed = this.trimHandoverOverlap(prev.text, raw.text, allowFullRetract, maxWords);
       if (trimmed !== null) return { ...raw, text: trimmed };
     }
     return raw;

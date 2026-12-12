@@ -457,5 +457,68 @@ await contestedPipeline.dispose();
   await bleedPipeline.dispose();
 }
 
+// ── Echoed reply ("Dank je wel." -> "Dank je wel.") & tiny-overlap word cap ────────────────────
+{
+  const echoDurable = new Map<string, TeamsCsrcTranscriptSegment>();
+  let echoNow = 0;
+  const echoPipeline = new TeamsCsrcGmeetPipeline({
+    now: () => echoNow,
+    buffer: { minAudioDuration: 0.4, maxBufferDuration: 30, idleTimeoutSec: 3 },
+    onSegment: (seg) => {
+      if (!seg.text.trim()) echoDurable.delete(seg.segmentId);
+      else if (seg.completed) echoDurable.set(seg.segmentId, seg);
+    },
+    transcribe: async (_pcm, _prompt, context) => {
+      if (context?.csrc === 201 || context?.csrc === 202) {
+        return {
+          text: 'Dank je wel.',
+          language: 'nl',
+          duration: 1.2,
+          segments: [{ text: 'Dank je wel.', start: 0, end: 1.2 } as any],
+        };
+      }
+      if (context?.csrc === 203) {
+        return {
+          text: 'We spreken volgende week dinsdag af.',
+          language: 'nl',
+          duration: 2.0,
+          segments: [{ text: 'We spreken volgende week dinsdag af.', start: 0, end: 2.0 } as any],
+        };
+      }
+      return {
+        text: 'Volgende week dinsdag af komt goed uit.',
+        language: 'nl',
+        duration: 2.0,
+        segments: [{ text: 'Volgende week dinsdag af komt goed uit.', start: 0, end: 2.0 } as any],
+      };
+    },
+  });
+  // CSRC 201: "Dank je wel." 0..1200 ms
+  echoPipeline.recordTransportEvent({ csrc: 201, active: true, tMs: 0 });
+  echoPipeline.feedMixedAudio(new Float32Array(19200).fill(0.1), 0);
+  echoPipeline.recordTransportEvent({ csrc: 201, active: false, tMs: 1200 });
+  // CSRC 202: "Dank je wel." 1000..2200 ms (200 ms overlap, extends 1000 ms past prev.endMs -> real echoed reply!)
+  echoPipeline.recordTransportEvent({ csrc: 202, active: true, tMs: 1000 });
+  echoPipeline.feedMixedAudio(new Float32Array(19200).fill(0.1), 1000);
+  echoPipeline.recordTransportEvent({ csrc: 202, active: false, tMs: 2200 });
+  // CSRC 203: 5000..7000 ms, CSRC 204: 6850..8850 ms (only 150 ms overlap -> maxWords=1, cannot strip 4 words!)
+  echoPipeline.recordTransportEvent({ csrc: 203, active: true, tMs: 5000 });
+  echoPipeline.feedMixedAudio(new Float32Array(32000).fill(0.1), 5000);
+  echoPipeline.recordTransportEvent({ csrc: 203, active: false, tMs: 7000 });
+  echoPipeline.recordTransportEvent({ csrc: 204, active: true, tMs: 6850 });
+  echoPipeline.feedMixedAudio(new Float32Array(32000).fill(0.1), 6850);
+  echoPipeline.recordTransportEvent({ csrc: 204, active: false, tMs: 8850 });
+
+  await echoPipeline.flush();
+  const byCsrc = new Map([...echoDurable.values()].map((s) => [s.csrc, s.text]));
+  check('real echoed reply extending past prev.endMs is NOT retracted',
+    byCsrc.get(202) === 'Dank je wel.',
+    JSON.stringify([...byCsrc]));
+  check('150 ms seam touch caps trimmed words and never strips 4 leading words',
+    byCsrc.get(204) === 'Volgende week dinsdag af komt goed uit.',
+    JSON.stringify([...byCsrc]));
+  await echoPipeline.dispose();
+}
+
 if (failed > 0) process.exit(1);
 console.log('\n✅ Teams CSRC lanes drive the shared GMeet window without Pyannote.');

@@ -23,8 +23,35 @@ export class MeetingLanguage {
   private settled: string | undefined;
   private leader: string | undefined;
   private tally: Record<string, number> = {};
+  private lastSig: number[] | null = null;
+  private lastPrefix = '';
+  private lastWords = 0;
+  private lastLang = '';
 
   constructor(private readonly log: (m: string) => void = console.log) {}
+
+  /** Sample 8 points across the first 0.5 s of PCM to recognize growing resubmissions of the same window. */
+  private audioHead(pcm: Float32Array): number[] | null {
+    const span = Math.min(pcm.length, SAMPLE_RATE / 2);
+    if (span < 8) return null;
+    const step = Math.floor(span / 8);
+    const sig: number[] = [];
+    let energy = 0;
+    for (let i = 0; i < 8; i++) {
+      const v = pcm[i * step];
+      sig.push(v);
+      energy += Math.abs(v);
+    }
+    return energy > 1e-6 ? sig : null;
+  }
+
+  private sameAudioHead(a: number[] | null, b: number[] | null): boolean {
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (Math.abs(a[i] - b[i]) > 1e-6) return false;
+    }
+    return true;
+  }
 
   /** The language to send with this window; none for a long window while unsettled, so Cohere detects it. */
   forWindow(pcm: Float32Array): string | undefined {
@@ -33,13 +60,27 @@ export class MeetingLanguage {
   }
 
   /** The decode of a window sent without a language: a long window's words count for the language Cohere
-   *  detected (short windows detect unreliably). */
+   *  detected (short windows detect unreliably). Growing 2 s resubmissions of the same window only count
+   *  their newly added words so 25 s of opening small talk cannot multiply to SETTLE_WORDS. */
   count(pcm: Float32Array, r: Pick<TranscriptionResult, 'text' | 'language' | 'language_probability'>): void {
     if (pcm.length < MIN_SEC * SAMPLE_RATE) return;
     const language = r.language?.toLowerCase() ?? '';
-    const words = (r.text ?? '').split(/\s+/).filter(Boolean).length;
+    const tokens = (r.text ?? '').split(/\s+/).filter(Boolean);
+    const words = tokens.length;
     if (this.settled || !COHERE_LANGUAGES.has(language) || (r.language_probability ?? 0) < MIN_PROB || !words) return;
-    this.tally[language] = (this.tally[language] ?? 0) + words;
+    const head = this.audioHead(pcm);
+    const prefixTokens = tokens.slice(0, 3).map((t) => t.toLowerCase());
+    const prefix = prefixTokens.length === 3 && new Set(prefixTokens).size > 1 ? prefixTokens.join(' ') : '';
+    const isResubmit =
+      language === this.lastLang &&
+      (this.sameAudioHead(head, this.lastSig) || (prefix !== '' && prefix === this.lastPrefix));
+    const added = isResubmit ? Math.max(0, words - this.lastWords) : words;
+    this.lastSig = head;
+    this.lastPrefix = prefix;
+    this.lastWords = isResubmit ? Math.max(this.lastWords, words) : words;
+    this.lastLang = language;
+    if (added <= 0) return;
+    this.tally[language] = (this.tally[language] ?? 0) + added;
     const total = Object.values(this.tally).reduce((a, b) => a + b, 0);
     if (total < PICK_WORDS) return;
     const [leader, leaderWords] = Object.entries(this.tally).sort((a, b) => b[1] - a[1])[0];

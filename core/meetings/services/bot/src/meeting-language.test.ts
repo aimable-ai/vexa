@@ -49,4 +49,25 @@ const check = (name: string, ok: boolean, got = '') => { if (!ok) failed++; cons
   check('short windows, unsupported, unsure and empty detections never count', m.forWindow(pcm(2)) === undefined);
 }
 
+{
+  // Growing 2 s resubmissions of the same 25 s English small-talk window must only count newly added
+  // words, not re-count the full window each time (which otherwise multiplies 55 words into 200+ and locks en).
+  const m = new MeetingLanguage(() => {});
+  const base = Array.from({ length: 60 }, (_, i) => `word${i}`);
+  for (let n = 10; n <= 55; n += 5) {
+    const buf = pcm(4 + (n - 10) * 0.4);
+    buf[0] = 0.25; buf[1000] = -0.15; buf[2000] = 0.3;
+    m.count(buf, { text: base.slice(0, n).join(' '), language: 'en', language_probability: 0.95 });
+  }
+  check('25 s of growing English resubmissions (55 real words) does NOT lock to en',
+    m.forWindow(pcm(5)) === undefined, String(m.forWindow(pcm(5))));
+  // Subsequent Dutch turns overtake and settle nl.
+  for (let k = 0; k < 4; k++) {
+    const nlWords = Array.from({ length: 45 }, (_, i) => `nl${k}_${i}`).join(' ');
+    m.count(pcm(6), { text: nlWords, language: 'nl', language_probability: 0.95 });
+  }
+  check('subsequent Dutch speech settles to nl after opening English small talk',
+    m.forWindow(pcm(5)) === 'nl', String(m.forWindow(pcm(5))));
+}
+
 if (failed) process.exit(1);
