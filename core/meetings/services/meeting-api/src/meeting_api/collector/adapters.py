@@ -1144,10 +1144,9 @@ class SqlAlchemyTranscriptStore:
                 else:
                     data.pop("dedup_group", None)
             if "join_offset_s" in updates:
+                data.pop("join_offset_s", None)
                 if updates["join_offset_s"] is not None:
                     data["join_offset_s"] = updates["join_offset_s"]
-                else:
-                    data.pop("join_offset_s", None)
             if "calendar_uid" in updates:
                 if updates["calendar_uid"]:
                     data["calendar_uid"] = updates["calendar_uid"]
