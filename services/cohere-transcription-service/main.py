@@ -49,6 +49,14 @@ if DEVICE == "cuda":
 proc = AutoProcessor.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
 model = AutoModelForSpeechSeq2Seq.from_pretrained(MODEL_ID, revision=MODEL_REVISION, dtype=torch.bfloat16).to(DEVICE).eval()
 tok = proc.tokenizer
+# Cohere's decoder natively predicts the <|lang|> token at step 5 right after <|verbatim|>.
+# Precompute the 5-token prefix and candidate language token ids once so language detection reuses `enc` in one step.
+_LID_LANGS = ("ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh")
+_LID_PREFIX = proc.apply_transcription_request(np.zeros(SAMPLE_RATE, dtype=np.float32), language=None)["decoder_input_ids"][0, :-1].to(DEVICE)
+_LID_IDS = torch.tensor(
+    [proc.apply_transcription_request(np.zeros(SAMPLE_RATE, dtype=np.float32), language=l)["decoder_input_ids"][0, -1].item() for l in _LID_LANGS],
+    dtype=torch.long, device=DEVICE,
+)
 LIVE_MODEL = "cohere-live"  # the bot's `model` for live windows
 gpu = threading.Lock()
 recordings = threading.Lock()  # one post-meeting recording at a time (live windows still go first)
@@ -88,9 +96,25 @@ def check_token(request: Request) -> None:
 
 
 def decode_audio(data: bytes) -> np.ndarray:
-    out = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0", "-f", "f32le", "-ac", "1", "-ar", str(SAMPLE_RATE), "pipe:1"],
-                         input=data, capture_output=True, check=True).stdout
+    # aresample follows container packet timestamps so WebM recordings with dropped Opus frames stay synced with
+    # the wall clock (~0.06 s vs ~40 s/hr drift), matching aimable-platform's MP4 mux (AIM-2937). Contiguous WAVs pass through unchanged.
+    out = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", "pipe:0", "-af", "aresample=async=1000:min_comp=0.03",
+         "-f", "f32le", "-ac", "1", "-ar", str(SAMPLE_RATE), "pipe:1"],
+        input=data, capture_output=True, check=True,
+    ).stdout
     return np.frombuffer(out, dtype=np.float32)
+
+
+@torch.inference_mode()
+def _detect_languages(enc) -> list[tuple[str, float]]:
+    """Native 1-step decoder language ID reusing `enc`: (iso_code, probability) per chunk."""
+    n = enc.last_hidden_state.shape[0]
+    ids = _LID_PREFIX.unsqueeze(0).expand(n, -1)
+    logits = model(encoder_outputs=enc, decoder_input_ids=ids).logits[:, -1, :].float()
+    probs = torch.softmax(logits, -1)[:, _LID_IDS]
+    best_p, best_i = probs.max(-1)
+    return [(_LID_LANGS[i.item()], float(p.item())) for i, p in zip(best_i, best_p)]
 
 
 def _texts(seqs) -> list[str]:
@@ -142,8 +166,11 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
         again = silence.missed(talk, words, len(audio), SAMPLE_RATE)
         if again:  # speech Cohere returned no words for, decoded again on its own
             extra, pieces = silence.cut(audio, again, SAMPLE_RATE)
-            more = _transcribe(extra, hotwords, language, False, lambda: gpu_turn(False))
-            words = sorted(words + _on_recording_clock(more, pieces), key=lambda w: w["start"])
+            # Reuse Pass 1's detected language so short (<4 s) missed stretches never hallucinate another language.
+            pass2_lang = language or (result["language"] if (result.get("language_probability") or 0.0) >= 0.5 else None)
+            more = _transcribe(extra, hotwords, pass2_lang, False, lambda: gpu_turn(False))
+            extra_words = silence.new_words_only(_on_recording_clock(more, pieces), words)
+            words = sorted(words + extra_words, key=lambda w: w["start"])
             result["name_swaps"] += more["name_swaps"]
     logger.info("%.0f s of %.0f s audio decoded, %d stretches of speech without words decoded again",
                 len(kept) / SAMPLE_RATE, len(audio) / SAMPLE_RATE, len(again))
@@ -168,11 +195,14 @@ def _transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: bo
     n_chunks = len(inp["audio_chunk_index"])
     hop = proc.feature_extractor.hop_length / proc.feature_extractor.sampling_rate
     texts, words, swaps, offset = [], [], 0, 0.0
+    lang_votes: dict[str, float] = {}
+    lang_prob_sum: dict[str, float] = {}
     for b in range(0, n_chunks, CHUNKS_PER_BATCH):
         with step():
             sub = {k: (v[b:b + CHUNKS_PER_BATCH].to(DEVICE, dtype=model.dtype) if torch.is_floating_point(v) else v[b:b + CHUNKS_PER_BATCH].to(DEVICE))
                    for k, v in inp.items() if k != "audio_chunk_index"}
             enc = model.model.encoder(sub["input_features"], attention_mask=sub["attention_mask"], output_hidden_states=True)
+            batch_lid = _detect_languages(enc) if language is None else []
             base = _texts(model.generate(**sub, num_beams=beams))
         redo = [k for k, t in enumerate(base) if looped(t)]
         if redo:  # decode again without repeated 4-grams: a silent chunk then comes out empty or short
@@ -205,10 +235,24 @@ def _transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: bo
         words += [{"word": " " + w["text"], "start": round(offset + w["timestamp"][0], 2), "end": round(offset + w["timestamp"][1], 2)}
                   for w in ts["chunks"]]
         offset += float(sub["attention_mask"].sum()) * hop
+        if batch_lid:
+            for (lg, pr), txt in zip(batch_lid, final):
+                wcount = len(txt.split())
+                if wcount:
+                    lang_votes[lg] = lang_votes.get(lg, 0.0) + wcount
+                    lang_prob_sum[lg] = lang_prob_sum.get(lg, 0.0) + wcount * pr
         texts += final
+    if language is not None:
+        det_lang, det_prob = language, 1.0
+    elif lang_votes:
+        det_lang = max(lang_votes, key=lang_votes.get)
+        det_prob = lang_prob_sum[det_lang] / lang_votes[det_lang]
+    else:
+        det_lang, det_prob = None, 0.0
     return {
         "text": " ".join(t for t in texts if t),
-        "language": language,  # Cohere names no language when it detects one
+        "language": det_lang,
+        "language_probability": round(det_prob, 4),
         "duration": round(len(audio) / SAMPLE_RATE, 2),
         "segments": _sentences(words),
         "name_swaps": swaps,
