@@ -1,0 +1,35 @@
+# Aimable admin relay beside the v012 stack on the Vexa host:
+#   docker compose -p vexa-admin-relay up -d --build
+# Needs .env with VEXA_ADMIN_TOKEN and RELAY_KEYS. Port 18058 on IPv4 only;
+# DOCKER-USER lets only allow-listed servers reach it.
+# Own network: the relay reaches admin-api through its published host port, not Vexa's DB or Redis.
+services:
+  relay:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      VEXA_ADMIN_URL: http://host.docker.internal:18057
+      RELAY_DB: /data/relay.db
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - relay-data:/data
+    ports:
+      - "0.0.0.0:18058:8080"
+    networks: [relay]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+volumes:
+  relay-data:
+
+networks:
+  relay:
