@@ -27,21 +27,27 @@ const PLACEHOLDER_NAME = /^(?:(?:teams|google) participant \(|unknown\b|speaker\
 /** The name without an organisation suffix: "Joost van Bruggen | MavenBlue" → "Joost van Bruggen". */
 export const bareName = (name: string): string => name.split(/ \| | \(/)[0].trim();
 
-export function createSpeakerIds(selfName?: string): SpeakerIds {
+export function createSpeakerIds(
+  selfName?: string,
+  onChange?: (participants: string[]) => void,
+): SpeakerIds {
   const idByName = new Map<string, string>();
   const ambiguous = new Set<string>();
   const seen = new Set<string>();
   const self = bareName(selfName ?? '').toLowerCase();
-  const see = (raw: unknown): void => {
+  const see = (raw: unknown): boolean => {
     const name = typeof raw === 'string' ? raw.trim() : '';
-    if (!name || PLACEHOLDER_NAME.test(name) || (self && bareName(name).toLowerCase() === self)) return;
+    if (!name || PLACEHOLDER_NAME.test(name) || (self && bareName(name).toLowerCase() === self)) return false;
+    if (seen.has(name)) return false;
     seen.add(name);
+    return true;
   };
   return {
     recordRoster(participants) {
       const idsByName = new Map<string, Set<string>>();
+      let added = false;
       for (const { id, name } of participants) {
-        see(name);
+        added = see(name) || added;
         if (!idsByName.has(name)) idsByName.set(name, new Set());
         idsByName.get(name)!.add(id);
       }
@@ -50,8 +56,11 @@ export function createSpeakerIds(selfName?: string): SpeakerIds {
         if (ids.size > 1) ambiguous.add(name);
         else idByName.set(name, [...ids][0]);
       }
+      if (added) onChange?.([...seen]);
     },
-    recordName: see,
+    recordName(name) {
+      if (see(name)) onChange?.([...seen]);
+    },
     idFor(name) {
       return ambiguous.has(name) ? undefined : idByName.get(name);
     },

@@ -67,7 +67,8 @@ export interface TeamsCsrcGmeetPipelineOptions {
   handoverCatchUpMs?: number;
   /** Maximum Whisper segment overhang past a CSRC ownership edge. Default: 600 ms. */
   ownershipSlackMs?: number;
-  /** Persist the latest clean GMeet draft if confirmation has not arrived. Default: 4000 ms. */
+  /** Persist the latest clean GMeet draft if confirmation has not arrived. Default: 10000 ms (gives
+   *  LocalAgreement-2 multiple 2 s passes to confirm or revise a forming draft before promoting it). */
   persistTimeoutMs?: number;
   /** GMeet-compatible window tuning. Defaults are identical to Google Meet. */
   buffer?: GmeetCompatibleBufferConfig;
@@ -156,6 +157,7 @@ export class TeamsCsrcGmeetPipeline {
   private readonly closing = new Set<Promise<void>>();
   private readonly onsetGapMs: number;
   private readonly lookbackMs: number;
+  private readonly handoverCatchUpMs: number;
   private readonly ownershipLookbackMs: number;
   private readonly ownershipSlackMs: number;
   private readonly persistTimeoutMs: number;
@@ -178,9 +180,10 @@ export class TeamsCsrcGmeetPipeline {
   constructor(private readonly options: TeamsCsrcGmeetPipelineOptions) {
     this.onsetGapMs = Math.max(0, options.onsetGapMs ?? 1000);
     this.lookbackMs = Math.max(0, options.lookbackMs ?? 600);
+    this.handoverCatchUpMs = Math.max(0, options.handoverCatchUpMs ?? 700);
     this.ownershipLookbackMs = Math.max(0, options.ownershipLookbackMs ?? 1200);
     this.ownershipSlackMs = Math.max(0, options.ownershipSlackMs ?? 600);
-    this.persistTimeoutMs = Math.max(0, options.persistTimeoutMs ?? 4000);
+    this.persistTimeoutMs = Math.max(0, options.persistTimeoutMs ?? 10000);
     this.trackNamer = new TrackNamer({
       selfName: options.selfName,
       // Teams sometimes exposes a media/topic handle — a session subject rather than the human's
@@ -190,6 +193,9 @@ export class TeamsCsrcGmeetPipeline {
       log: options.log && ((m) => options.log!(`[track-namer] ${m}`)),
     });
     this.manager = new GmeetCompatibleBuffer({
+      // Flush trailing/short replies after 3 s of real silence instead of GMeet's 15 s default,
+      // without interrupting < 3 s mid-turn pauses or 1 s CSRC flickers.
+      idleTimeoutSec: 3,
       ...options.buffer,
       // Teams' wall-clock witness proved that GMeet's confirmed-prefix early-return can otherwise
       // suppress a Whisper-available trailing draft for > 4 seconds. The shared module's default
@@ -281,7 +287,7 @@ export class TeamsCsrcGmeetPipeline {
         // back to completed:false. A word-prefix extension may still grow that persisted row as
         // completed:true; a non-prefix Whisper revision waits for real confirmation.
         if (this.promotedDraftIds.has(segmentId)) {
-          const previous = this.published.get(segmentId)?.text ?? '';
+          const previous = this.rawPublished.get(segmentId)?.text ?? '';
           if (this.isWordPrefix(previous, text)) {
             this.publish(
               sourceKey,
@@ -573,12 +579,112 @@ export class TeamsCsrcGmeetPipeline {
     this.reconcilePublished();
   }
 
+  private tokenizeWords(value: string): Array<{ norm: string; start: number; end: number }> {
+    const tokens: Array<{ norm: string; start: number; end: number }> = [];
+    for (const match of value.matchAll(/[\p{L}\p{N}]+/gu)) {
+      if (match.index === undefined) continue;
+      tokens.push({
+        norm: match[0].toLocaleLowerCase(),
+        start: match.index,
+        end: match.index + match[0].length,
+      });
+    }
+    return tokens;
+  }
+
+  /** Trim 2–6 leading words from a multi-word `nextText`, or a full ghost tightly bounded to the
+   *  previous turn's end (`allowFullRetract`), when they repeat the exact suffix of `prevText` across
+   *  a Teams handover catch-up overlap. `maxWords` scales with the overlap duration so a 100 ms touch
+   *  cannot strip 6 words, and a real echoed reply extending past `prev.endMs` is never retracted. */
+  private trimHandoverOverlap(
+    prevText: string,
+    nextText: string,
+    allowFullRetract: boolean,
+    maxWords: number,
+  ): string | null {
+    const prevWords = this.tokenizeWords(prevText);
+    const nextWords = this.tokenizeWords(nextText);
+    if (prevWords.length === 0 || nextWords.length === 0) return null;
+    const minK = nextWords.length === 1 && allowFullRetract ? 1 : 2;
+    const maxK = Math.min(maxWords, 6, prevWords.length, nextWords.length);
+    if (maxK < minK) return null;
+    let matched = 0;
+    for (let k = maxK; k >= minK; k--) {
+      let ok = true;
+      for (let i = 0; i < k; i++) {
+        if (prevWords[prevWords.length - k + i].norm !== nextWords[i].norm) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        matched = k;
+        break;
+      }
+    }
+    if (matched === 0) return null;
+    const remainder = nextText
+      .slice(nextWords[matched - 1].end)
+      .replace(/^[\s,.;:!?—–-]+/, '')
+      .trim();
+    if (!remainder) return allowFullRetract ? '' : null;
+    const startedUpper = /^\p{Lu}/u.test(nextText.trimStart());
+    return startedUpper
+      ? remainder.replace(/^\p{L}/u, (ch) => ch.toLocaleUpperCase())
+      : remainder;
+  }
+
+  private trimHandoverBleed(
+    raw: TeamsCsrcTranscriptSegment,
+    earlierConfirmed: TeamsCsrcTranscriptSegment[],
+  ): TeamsCsrcTranscriptSegment {
+    if (!raw.text.trim()) return raw;
+    const maxLookbackMs = ((this.options.buffer?.maxBufferDuration ?? 30) + 5) * 1000;
+    for (let i = earlierConfirmed.length - 1; i >= 0; i--) {
+      const prev = earlierConfirmed[i];
+      if (raw.startMs - prev.startMs > maxLookbackMs) break;
+      if (prev.csrc === raw.csrc || !prev.completed || !prev.text.trim()) continue;
+      // Strict handover-seam overlap only: `raw` starts strictly after `prev` (preserving
+      // simultaneous-start contested rows) and inside `prev`'s audio window (100 ms–2 s overlap),
+      // where Teams' server-mixed `handoverCatchUpMs` delivers duplicate edge audio to both lanes.
+      const overlapMs = prev.endMs - raw.startMs;
+      if (prev.startMs >= raw.startMs || overlapMs < 100 || overlapMs > 2000) continue;
+      const rawDurationMs = Math.max(0, raw.endMs - raw.startMs);
+      // Only retract a full completed row when it lies inside the handover catch-up window (+ frame slack),
+      // does not extend meaningfully past `prev.endMs`, and is at least half covered by `prev`
+      // (protecting real overlapping 1-word replies and forming drafts whose endMs is still startMs).
+      const allowFullRetract =
+        raw.completed &&
+        overlapMs <= this.handoverCatchUpMs + 150 &&
+        raw.endMs <= prev.endMs + 150 &&
+        overlapMs >= rawDurationMs * 0.5;
+      // At fast speech (~6 words/s, plus frame-boundary slack), cap trimmed words proportionally to
+      // the overlap window so a 150 ms touch (maxWords=1) never strips multi-word prefixes.
+      const maxWords = Math.min(6, Math.max(1, Math.ceil(overlapMs / 150)));
+      const trimmed = this.trimHandoverOverlap(prev.text, raw.text, allowFullRetract, maxWords);
+      if (trimmed !== null) return { ...raw, text: trimmed };
+    }
+    return raw;
+  }
+
   private reconcilePublished(): void {
-    for (const raw of this.rawPublished.values()) {
-      // Contest detection is internal abstention/telemetry. Customer transcript text is always
-      // Whisper's confirmed text verbatim; implementation diagnostics never enter public rows.
-      const desired = raw;
+    const ordered = [...this.rawPublished.values()].sort(
+      (a, b) => a.startMs - b.startMs || a.endMs - b.endMs || a.segmentId.localeCompare(b.segmentId),
+    );
+    const effectiveConfirmed: TeamsCsrcTranscriptSegment[] = [];
+    for (const raw of ordered) {
+      // Contest detection is internal abstention/telemetry; implementation diagnostics never enter
+      // public rows. Only duplicate words bleeding across a Teams handover overlap seam are trimmed.
+      const desired = this.trimHandoverBleed(raw, effectiveConfirmed);
       const previous = this.published.get(raw.segmentId);
+      if (!desired.text.trim()) {
+        if (previous) {
+          this.published.delete(raw.segmentId);
+          this.options.onSegment({ ...previous, text: '', completed: false });
+        }
+        continue;
+      }
+      if (desired.completed) effectiveConfirmed.push(desired);
       if (previous && previous.text === desired.text && previous.speaker === desired.speaker
           && previous.completed === desired.completed && previous.startMs === desired.startMs
           && previous.endMs === desired.endMs && previous.language === desired.language) continue;

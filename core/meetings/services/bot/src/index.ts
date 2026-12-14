@@ -28,7 +28,7 @@ import { loadInvocation, InvocationError, speakerStreamConfigFromEnv, type Invoc
 import type { Act, LifecycleEvent, TranscriptSegment } from './contracts.js';
 import { createOrchestrator } from './orchestrator.js';
 import { createHttpLifecycleSink } from './adapters/lifecycle-http.js';
-import { createRedisTranscriptSink, redisClientFrom } from './adapters/transcript-redis.js';
+import { createRedisTranscriptSink, mutableChannel, redisClientFrom } from './adapters/transcript-redis.js';
 import { createRedisActsSource, redisActsClientFrom } from './adapters/acts-redis.js';
 import { createBrowserJoinDriver, shouldRestartJoin } from './join-driver.js';
 import { createSpeakerIds, turnsWithSpeakerIds, withSpeakerIds } from './speaker-ids.js';
@@ -216,7 +216,14 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
   // "what did this meeting actually say?" could only be answered by re-running it against a redis
   // that no longer exists by then.
   const snapshot = signalRecorder ? wrapTranscriptWithSnapshot<TranscriptSegment, TranscriptSink>(liveTranscript, signalRecorder.transcriptPath) : null;
-  const speakerIds = createSpeakerIds(inv.botName);
+  const publishParticipants = (participants: string[]): void => {
+    if (participants.length === 0) return;
+    void transcriptClient.publish(
+      mutableChannel(meetingId),
+      JSON.stringify({ type: 'meeting.participants', meeting: { id: meetingId }, payload: { participants } }),
+    ).catch(() => { /* best-effort live roster hint; never disturb the meeting */ });
+  };
+  const speakerIds = createSpeakerIds(inv.botName, publishParticipants);
   const transcript: TranscriptSink = withSpeakerIds(snapshot ?? liveTranscript, speakerIds);
   // Counts STT failures across the meeting so the terminal lifecycle event can carry WHY a
   // transcript is short or empty, instead of leaving it indistinguishable from a silent room.
@@ -295,10 +302,22 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
     const chat = createMeetingChat({
       platform: inv.platform, botName: inv.botName, meetingId, redis: transcriptClient, ops: pageChatOps(sess.page, inv.platform),
     });
+    let rosterHeartbeat: ReturnType<typeof setInterval> | null = null;
     pipeline = {
       ...live,
-      async start() { await live.start(); void chat.start(); },
-      async stop() { chat.stop(); await live.stop(); },
+      async start() {
+        await live.start();
+        void chat.start();
+        // Periodic snapshot so late-joining/refreshed viewers receive the live roster without DB state.
+        if (rosterHeartbeat) clearInterval(rosterHeartbeat);
+        rosterHeartbeat = setInterval(() => publishParticipants(speakerIds.participants()), 15_000);
+        rosterHeartbeat.unref?.();
+      },
+      async stop() {
+        if (rosterHeartbeat) { clearInterval(rosterHeartbeat); rosterHeartbeat = null; }
+        chat.stop();
+        await live.stop();
+      },
       speakerEvents: () => turnsWithSpeakerIds(live.speakerEvents?.() ?? [], speakerIds),
       participants: speakerIds.participants,
     };

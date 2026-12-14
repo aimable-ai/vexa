@@ -758,5 +758,32 @@ const ofType = (observations: TeamsProducerObservation[], type: string): TeamsPr
   watcher.destroy();
 }
 
+// ── 7. Once a primary indicator fires, class-token-delta stops firing on idle Griffel toggles ──
+{
+  const { tile, outline } = makeTile('primary-suppresses-delta', 'Bas', { outline: true });
+  const h = start([tile]);
+  await settle();
+  // Bas speaks via vdi-occlusion (primary indicator).
+  h.advance(250);
+  outline!.setAttribute('class', 'vdi-frame-occlusion');
+  frame();
+  await settle();
+  // Bas stops speaking and Teams swaps in an idle Griffel class token (e.g. ___1ikhnuj).
+  h.advance(300);
+  outline!.setAttribute('class', '___1ikhnuj');
+  frame();
+  await settle();
+  h.advance(300);
+  outline!.setAttribute('class', '___1ikhnuj ___extra');
+  frame();
+  await settle();
+  const fired = ofType(h.observations, 'indicator-fired') as any[];
+  check('once vdi-occlusion has fired, idle Griffel class toggles do not fire class-token-delta',
+    fired.some((o) => o.indicator === 'vdi-occlusion')
+    && fired.every((o) => o.indicator !== 'class-token-delta'),
+    JSON.stringify(fired));
+  h.watcher.destroy();
+}
+
 if (failed) { console.error(`\n❌ teams speaker indicators: ${failed} checks FAILED.`); process.exit(1); }
 console.log('\n✅ teams speaker indicators: coverage is accounted for, candidates are named, silence is reported.');
