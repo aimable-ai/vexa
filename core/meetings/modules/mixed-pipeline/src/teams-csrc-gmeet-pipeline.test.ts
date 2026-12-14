@@ -422,11 +422,11 @@ await contestedPipeline.dispose();
     bleedPipeline.feedMixedAudio(new Float32Array(8000).fill(0.1), bleedNow);
   }
   bleedPipeline.recordTransportEvent({ csrc: 102, active: false, tMs: 4700 });
-  // CSRC 103 overlaps 4400..5000 ms (300 ms overlap) repeating only "Prima." (tight seam ghost)
-  bleedPipeline.recordTransportEvent({ csrc: 103, active: true, tMs: 4400 });
-  bleedNow = 4400;
+  // CSRC 103 overlaps 4200..4800 ms (500 ms overlap, +100 ms slack) repeating only "Prima." (tight seam ghost)
+  bleedPipeline.recordTransportEvent({ csrc: 103, active: true, tMs: 4200 });
+  bleedNow = 4200;
   bleedPipeline.feedMixedAudio(new Float32Array(9600).fill(0.1), bleedNow);
-  bleedPipeline.recordTransportEvent({ csrc: 103, active: false, tMs: 5000 });
+  bleedPipeline.recordTransportEvent({ csrc: 103, active: false, tMs: 4800 });
   // CSRC 105 overlaps 4400..6200 ms with a multi-word turn starting with 1 overlapping word ("Prima, dat werkt...")
   bleedPipeline.recordTransportEvent({ csrc: 105, active: true, tMs: 4400 });
   for (let i = 0; i < 4; i++) {
@@ -462,8 +462,11 @@ await contestedPipeline.dispose();
   const echoDurable = new Map<string, TeamsCsrcTranscriptSegment>();
   let echoNow = 0;
   const echoPipeline = new TeamsCsrcGmeetPipeline({
-    now: () => echoNow,
-    buffer: { minAudioDuration: 0.4, maxBufferDuration: 30, idleTimeoutSec: 3 },
+    lookbackMs: 0,
+    flickerHoldMs: 0,
+    floorHoldMaxMs: 0,
+    onsetGapMs: 1000,
+    buffer: { scheduleSubmissions: false, now: () => echoNow, silenceRmsThreshold: 0, minAudioDuration: 0.4, maxBufferDuration: 30, idleTimeoutSec: 3 },
     onSegment: (seg) => {
       if (!seg.text.trim()) echoDurable.delete(seg.segmentId);
       else if (seg.completed) echoDurable.set(seg.segmentId, seg);
@@ -485,11 +488,43 @@ await contestedPipeline.dispose();
           segments: [{ text: 'We spreken volgende week dinsdag af.', start: 0, end: 2.0 } as any],
         };
       }
+      if (context?.csrc === 204) {
+        return {
+          text: 'Volgende week dinsdag af komt goed uit.',
+          language: 'nl',
+          duration: 2.0,
+          segments: [{ text: 'Volgende week dinsdag af komt goed uit.', start: 0, end: 2.0 } as any],
+        };
+      }
+      if (context?.csrc === 205) {
+        return {
+          text: 'Dan doen we dat, prima?',
+          language: 'nl',
+          duration: 3.0,
+          segments: [{ text: 'Dan doen we dat, prima?', start: 0, end: 3.0 } as any],
+        };
+      }
+      if (context?.csrc === 206) {
+        return {
+          text: 'Prima.',
+          language: 'nl',
+          duration: 0.4,
+          segments: [{ text: 'Prima.', start: 0, end: 0.4 } as any],
+        };
+      }
+      if (context?.csrc === 207) {
+        return {
+          text: 'Dat klopt, ja?',
+          language: 'nl',
+          duration: 2.0,
+          segments: [{ text: 'Dat klopt, ja?', start: 0, end: 2.0 } as any],
+        };
+      }
       return {
-        text: 'Volgende week dinsdag af komt goed uit.',
+        text: 'Ja.',
         language: 'nl',
-        duration: 2.0,
-        segments: [{ text: 'Volgende week dinsdag af komt goed uit.', start: 0, end: 2.0 } as any],
+        duration: 0.25,
+        segments: [{ text: 'Ja.', start: 0, end: 0.25 } as any],
       };
     },
   });
@@ -508,6 +543,20 @@ await contestedPipeline.dispose();
   echoPipeline.recordTransportEvent({ csrc: 204, active: true, tMs: 6850 });
   echoPipeline.feedMixedAudio(new Float32Array(32000).fill(0.1), 6850);
   echoPipeline.recordTransportEvent({ csrc: 204, active: false, tMs: 8850 });
+  // CSRC 205: "...prima?" 10000..13000 ms; CSRC 206: "Prima." 12850..13250 ms (150 ms overlap, +250 ms past prev -> keep!)
+  echoPipeline.recordTransportEvent({ csrc: 205, active: true, tMs: 10000 });
+  echoPipeline.feedMixedAudio(new Float32Array(48000).fill(0.1), 10000);
+  echoPipeline.recordTransportEvent({ csrc: 205, active: false, tMs: 13000 });
+  echoPipeline.recordTransportEvent({ csrc: 206, active: true, tMs: 12850 });
+  echoPipeline.feedMixedAudio(new Float32Array(6400).fill(0.1), 12850);
+  echoPipeline.recordTransportEvent({ csrc: 206, active: false, tMs: 13250 });
+  // CSRC 207: "Dat klopt, ja?" 16000..18000 ms; CSRC 208: "Ja." 17880..18130 ms (120 ms overlap < half of 250 ms -> keep!)
+  echoPipeline.recordTransportEvent({ csrc: 207, active: true, tMs: 16000 });
+  echoPipeline.feedMixedAudio(new Float32Array(32000).fill(0.1), 16000);
+  echoPipeline.recordTransportEvent({ csrc: 207, active: false, tMs: 18000 });
+  echoPipeline.recordTransportEvent({ csrc: 208, active: true, tMs: 17880 });
+  echoPipeline.feedMixedAudio(new Float32Array(4000).fill(0.1), 17880);
+  echoPipeline.recordTransportEvent({ csrc: 208, active: false, tMs: 18130 });
 
   await echoPipeline.flush();
   const byCsrc = new Map([...echoDurable.values()].map((s) => [s.csrc, s.text]));
@@ -516,6 +565,12 @@ await contestedPipeline.dispose();
     JSON.stringify([...byCsrc]));
   check('150 ms seam touch caps trimmed words and never strips 4 leading words',
     byCsrc.get(204) === 'Volgende week dinsdag af komt goed uit.',
+    JSON.stringify([...byCsrc]));
+  check('real 1-word reply overlapping 150 ms and ending 250 ms past prev is NOT retracted',
+    byCsrc.get(206) === 'Prima.',
+    JSON.stringify([...byCsrc]));
+  check('short 1-word reply less than half covered by overlap is NOT retracted',
+    byCsrc.get(208) === 'Ja.',
     JSON.stringify([...byCsrc]));
   await echoPipeline.dispose();
 }

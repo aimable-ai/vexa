@@ -157,6 +157,7 @@ export class TeamsCsrcGmeetPipeline {
   private readonly closing = new Set<Promise<void>>();
   private readonly onsetGapMs: number;
   private readonly lookbackMs: number;
+  private readonly handoverCatchUpMs: number;
   private readonly ownershipLookbackMs: number;
   private readonly ownershipSlackMs: number;
   private readonly persistTimeoutMs: number;
@@ -179,6 +180,7 @@ export class TeamsCsrcGmeetPipeline {
   constructor(private readonly options: TeamsCsrcGmeetPipelineOptions) {
     this.onsetGapMs = Math.max(0, options.onsetGapMs ?? 1000);
     this.lookbackMs = Math.max(0, options.lookbackMs ?? 600);
+    this.handoverCatchUpMs = Math.max(0, options.handoverCatchUpMs ?? 700);
     this.ownershipLookbackMs = Math.max(0, options.ownershipLookbackMs ?? 1200);
     this.ownershipSlackMs = Math.max(0, options.ownershipSlackMs ?? 600);
     this.persistTimeoutMs = Math.max(0, options.persistTimeoutMs ?? 10000);
@@ -285,7 +287,7 @@ export class TeamsCsrcGmeetPipeline {
         // back to completed:false. A word-prefix extension may still grow that persisted row as
         // completed:true; a non-prefix Whisper revision waits for real confirmation.
         if (this.promotedDraftIds.has(segmentId)) {
-          const previous = this.published.get(segmentId)?.text ?? '';
+          const previous = this.rawPublished.get(segmentId)?.text ?? '';
           if (this.isWordPrefix(previous, text)) {
             this.publish(
               sourceKey,
@@ -647,9 +649,18 @@ export class TeamsCsrcGmeetPipeline {
       // where Teams' server-mixed `handoverCatchUpMs` delivers duplicate edge audio to both lanes.
       const overlapMs = prev.endMs - raw.startMs;
       if (prev.startMs >= raw.startMs || overlapMs < 100 || overlapMs > 2000) continue;
-      const allowFullRetract = raw.endMs <= prev.endMs + 400;
-      // At normal speech (~3–4 words/s), cap trimmed words proportionally to the actual overlap window.
-      const maxWords = Math.min(6, Math.max(1, Math.ceil(overlapMs / 250)));
+      const rawDurationMs = Math.max(0, raw.endMs - raw.startMs);
+      // Only retract a full completed row when it lies inside the handover catch-up window (+ frame slack),
+      // does not extend meaningfully past `prev.endMs`, and is at least half covered by `prev`
+      // (protecting real overlapping 1-word replies and forming drafts whose endMs is still startMs).
+      const allowFullRetract =
+        raw.completed &&
+        overlapMs <= this.handoverCatchUpMs + 150 &&
+        raw.endMs <= prev.endMs + 150 &&
+        overlapMs >= rawDurationMs * 0.5;
+      // At fast speech (~6 words/s, plus frame-boundary slack), cap trimmed words proportionally to
+      // the overlap window so a 150 ms touch (maxWords=1) never strips multi-word prefixes.
+      const maxWords = Math.min(6, Math.max(1, Math.ceil(overlapMs / 150)));
       const trimmed = this.trimHandoverOverlap(prev.text, raw.text, allowFullRetract, maxWords);
       if (trimmed !== null) return { ...raw, text: trimmed };
     }

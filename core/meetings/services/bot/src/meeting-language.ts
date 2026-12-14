@@ -18,15 +18,21 @@ const SETTLE_WORDS = 150;
 const MIN_PROB = 0.5;
 /** The languages cohere-transcribe accepts; anything else would be refused. */
 const COHERE_LANGUAGES = new Set(['ar', 'de', 'el', 'en', 'es', 'fr', 'it', 'ja', 'ko', 'nl', 'pl', 'pt', 'vi', 'zh']);
+/** Bounded LRU of recent windows so interleaved speaker streams don't defeat resubmit deduplication. */
+const RECENT_WINDOWS = 12;
+
+interface RecentWindow {
+  sig: number[] | null;
+  prefix: string;
+  lang: string;
+  words: number;
+}
 
 export class MeetingLanguage {
   private settled: string | undefined;
   private leader: string | undefined;
   private tally: Record<string, number> = {};
-  private lastSig: number[] | null = null;
-  private lastPrefix = '';
-  private lastWords = 0;
-  private lastLang = '';
+  private recent: RecentWindow[] = [];
 
   constructor(private readonly log: (m: string) => void = console.log) {}
 
@@ -71,14 +77,30 @@ export class MeetingLanguage {
     const head = this.audioHead(pcm);
     const prefixTokens = tokens.slice(0, 3).map((t) => t.toLowerCase());
     const prefix = prefixTokens.length === 3 && new Set(prefixTokens).size > 1 ? prefixTokens.join(' ') : '';
-    const isResubmit =
-      language === this.lastLang &&
-      (this.sameAudioHead(head, this.lastSig) || (prefix !== '' && prefix === this.lastPrefix));
-    const added = isResubmit ? Math.max(0, words - this.lastWords) : words;
-    this.lastSig = head;
-    this.lastPrefix = prefix;
-    this.lastWords = isResubmit ? Math.max(this.lastWords, words) : words;
-    this.lastLang = language;
+    let matchIdx = -1;
+    for (let i = this.recent.length - 1; i >= 0; i--) {
+      const entry = this.recent[i];
+      if (entry.lang !== language) continue;
+      const sigMatch = this.sameAudioHead(head, entry.sig);
+      const prefixMatch = (head === null || entry.sig === null) && prefix !== '' && prefix === entry.prefix;
+      if (sigMatch || prefixMatch) {
+        matchIdx = i;
+        break;
+      }
+    }
+    let added: number;
+    if (matchIdx >= 0) {
+      const [entry] = this.recent.splice(matchIdx, 1);
+      added = Math.max(0, words - entry.words);
+      entry.words = Math.max(entry.words, words);
+      if (head !== null) entry.sig = head;
+      if (prefix !== '') entry.prefix = prefix;
+      this.recent.push(entry);
+    } else {
+      added = words;
+      this.recent.push({ sig: head, prefix, lang: language, words });
+      if (this.recent.length > RECENT_WINDOWS) this.recent.shift();
+    }
     if (added <= 0) return;
     this.tally[language] = (this.tally[language] ?? 0) + added;
     const total = Object.values(this.tally).reduce((a, b) => a + b, 0);

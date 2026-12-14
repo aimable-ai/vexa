@@ -70,4 +70,22 @@ const check = (name: string, ok: boolean, got = '') => { if (!ok) failed++; cons
     m.forWindow(pcm(5)) === 'nl', String(m.forWindow(pcm(5))));
 }
 
+{
+  // Interleaved growing windows from two speakers must still count each stream's resubmissions once.
+  const m = new MeetingLanguage(() => {});
+  const aWords = Array.from({ length: 45 }, (_, i) => `alice${i}`);
+  const bWords = Array.from({ length: 45 }, (_, i) => `bob${i}`);
+  for (const n of [20, 30, 42]) {
+    const bufA = pcm(4 + n * 0.1);
+    bufA[0] = 0.25; bufA[1000] = -0.15; bufA[2000] = 0.3;
+    m.count(bufA, { text: aWords.slice(0, n).join(' '), language: 'en', language_probability: 0.95 });
+    const bufB = pcm(4 + n * 0.1);
+    bufB[0] = -0.4; bufB[1000] = 0.2; bufB[2000] = -0.1;
+    m.count(bufB, { text: bWords.slice(0, n).join(' '), language: 'en', language_probability: 0.95 });
+  }
+  // 42 + 42 = 84 real English words (well below SETTLE_WORDS=150; without multi-window dedupe this hits 184 and locks en).
+  check('interleaved growing English windows from 2 speakers (84 real words) do NOT lock to en',
+    m.forWindow(pcm(5)) === undefined, String(m.forWindow(pcm(5))));
+}
+
 if (failed) process.exit(1);
