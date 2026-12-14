@@ -117,9 +117,17 @@ def due_rows(rows: list[dict], *, now: datetime,
         at = _parse_iso(data.get("scheduled_at"))
         if at is None:
             continue
-        # Teams bots reach the lobby in under 30 s; Meet needs slack for Google's refusals (AIM-3035).
-        lead = teams_lead_s if teams_lead_s is not None and row.get("platform") == "teams" else lead_s
-        if now < at - timedelta(seconds=lead) or now > at + timedelta(seconds=grace_s):
+        # Aimable AIM-3131: the planner's own join moment (seconds from the start, negative =
+        # before) replaces the server lead; the grace window then runs from that moment.
+        offset = data.get("join_offset_s")
+        if isinstance(offset, int) and not isinstance(offset, bool):
+            opens = at + timedelta(seconds=offset)
+            closes = at + timedelta(seconds=max(offset, 0) + grace_s)
+        else:
+            # Teams bots reach the lobby in under 30 s; Meet needs slack for Google's refusals (AIM-3035).
+            lead = teams_lead_s if teams_lead_s is not None and row.get("platform") == "teams" else lead_s
+            opens, closes = at - timedelta(seconds=lead), at + timedelta(seconds=grace_s)
+        if now < opens or now > closes:
             continue
         retry_at = _parse_iso(data.get("auto_join_next_retry"))
         if retry_at is not None and now < retry_at:

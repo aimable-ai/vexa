@@ -263,6 +263,22 @@ def test_due_rows_window_edges():
                           "native_meeting_id": NID, "data": {}}], now=NOW)
 
 
+def test_join_offset_replaces_the_lead_and_moves_the_grace_window():
+    """AIM-3131: a planner's ``join_offset_s`` decides when the bot sets out, for either sign."""
+    def row(at, offset):
+        return {"id": 1, "user_id": USER, "platform": PLAT, "native_meeting_id": NID,
+                "data": {"scheduled_at": at.isoformat(), "join_offset_s": offset}}
+    # +120: not due until two minutes after the start, even inside the server lead.
+    assert not due_rows([row(NOW - timedelta(seconds=119), 120)], now=NOW, lead_s=300)
+    assert due_rows([row(NOW - timedelta(seconds=121), 120)], now=NOW, lead_s=300)
+    # The grace window runs from the moved moment.
+    assert due_rows([row(NOW - timedelta(seconds=700), 120)], now=NOW, grace_s=600)
+    assert not due_rows([row(NOW - timedelta(seconds=721), 120)], now=NOW, grace_s=600)
+    # -60: one minute before the start, not the server's five.
+    assert not due_rows([row(NOW + timedelta(seconds=61), -60)], now=NOW, lead_s=300)
+    assert due_rows([row(NOW + timedelta(seconds=59), -60)], now=NOW, lead_s=300)
+
+
 def test_default_lead_dispatches_two_minutes_before_the_start():
     """#1208 — the PRODUCT default: a meeting starting in 119s is due, one starting in 121s is not.
     Two minutes of lead is what puts the bot in the lobby AT the scheduled start rather than

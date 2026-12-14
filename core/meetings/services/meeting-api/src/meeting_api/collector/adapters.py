@@ -938,7 +938,7 @@ class SqlAlchemyTranscriptStore:
                                      workspace_source=None, attendees=None,
                                      auto_join_last_attempt=None,
                                      auto_join_error=None, spawn=None,
-                                     dedup_group=None) -> dict:
+                                     dedup_group=None, join_offset_s=None) -> dict:
         """Insert a PLANNED row (intent status, no bot). Takes the SAME per-user advisory lock as
         ``bot_spawn.create_meeting_guarded`` so planned-create serializes with concurrent spawns
         and calendar sync; the unique partial index remains the DB-level backstop (→ duplicate).
@@ -980,6 +980,8 @@ class SqlAlchemyTranscriptStore:
             data["spawn"] = spawn
         if dedup_group:
             data["dedup_group"] = dedup_group
+        if join_offset_s is not None:
+            data["join_offset_s"] = join_offset_s
         status = "scheduled" if scheduled_at else "idle"
 
         async with self._session_factory() as db:
@@ -1141,6 +1143,11 @@ class SqlAlchemyTranscriptStore:
                     data["dedup_group"] = updates["dedup_group"]
                 else:
                     data.pop("dedup_group", None)
+            if "join_offset_s" in updates:
+                if updates["join_offset_s"] is not None:
+                    data["join_offset_s"] = updates["join_offset_s"]
+                else:
+                    data.pop("join_offset_s", None)
             if "calendar_uid" in updates:
                 if updates["calendar_uid"]:
                     data["calendar_uid"] = updates["calendar_uid"]
