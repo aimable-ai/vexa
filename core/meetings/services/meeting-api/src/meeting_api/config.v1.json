@@ -527,6 +527,13 @@
    "targets": []
   },
   {
+   "key": "AUTO_JOIN_LEAD_S_TEAMS",
+   "class": "defaulted",
+   "default": "",
+   "description": "auto-join lead (s) for Teams bots; unset uses AUTO_JOIN_LEAD_S.",
+   "targets": []
+  },
+  {
    "key": "AUTO_JOIN_GRACE_S",
    "class": "defaulted",
    "default": "600",
