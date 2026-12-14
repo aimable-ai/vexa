@@ -135,6 +135,18 @@ def _validated_dedup_group(value) -> Optional[str]:
     return value or None
 
 
+def _validated_join_offset(value) -> Optional[int]:
+    """Aimable AIM-3131: when the auto-join bot sets out, in seconds relative to
+    ``scheduled_at`` (negative = before the start). Absent = the server's lead."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise HTTPException(status_code=422, detail="'join_offset_s' must be an integer")
+    if not -900 <= value <= 900:
+        raise HTTPException(status_code=422, detail="'join_offset_s' must be between -900 and 900")
+    return value
+
+
 def _resolve_user_id(x_user_id: Optional[str]) -> int:
     """The gateway injects ``x-user-id`` after it resolves ``x-api-key`` (anti-spoofing: it
     strips any client-supplied identity header first). Missing → 401 fail-closed."""
@@ -433,12 +445,13 @@ def build_router(
             raise HTTPException(status_code=422, detail="'auto_join' must be a boolean")
         spawn = _validated_spawn(payload.get("spawn"))
         dedup_group = _validated_dedup_group(payload.get("dedup_group"))
+        join_offset_s = _validated_join_offset(payload.get("join_offset_s"))
 
         row = await store.create_planned_meeting(
             user_id, platform=platform, native_meeting_id=native_id,
             title=title, scheduled_at=scheduled_at, meeting_url=meeting_url,
             workspace_id=workspace_id, auto_join=auto_join, spawn=spawn,
-            dedup_group=dedup_group,
+            dedup_group=dedup_group, join_offset_s=join_offset_s,
         )
         if isinstance(row, dict) and row.get("error") == "duplicate":
             raise HTTPException(
@@ -524,6 +537,8 @@ def build_router(
             updates["spawn"] = _validated_spawn(payload["spawn"])
         if "dedup_group" in payload:
             updates["dedup_group"] = _validated_dedup_group(payload["dedup_group"])
+        if "join_offset_s" in payload:
+            updates["join_offset_s"] = _validated_join_offset(payload["join_offset_s"])
         if not updates:
             raise HTTPException(status_code=422, detail="no editable fields in body")
 

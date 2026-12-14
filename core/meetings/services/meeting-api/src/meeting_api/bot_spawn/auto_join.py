@@ -119,7 +119,15 @@ def due_rows(rows: list[dict], *, now: datetime,
             continue
         # Teams bots reach the lobby in under 30 s; Meet needs slack for Google's refusals (AIM-3035).
         lead = teams_lead_s if teams_lead_s is not None and row.get("platform") == "teams" else lead_s
-        if now < at - timedelta(seconds=lead) or now > at + timedelta(seconds=grace_s):
+        # Aimable AIM-3131: a planner's join_offset_s (seconds from the start, negative = before) is
+        # when the bot should be in the meeting; it sets out the lead before that, and the grace
+        # window runs from that moment.
+        offset = data.get("join_offset_s")
+        if not isinstance(offset, int) or isinstance(offset, bool):
+            offset = 0
+        opens = at + timedelta(seconds=offset - lead)
+        closes = at + timedelta(seconds=max(offset, 0) + grace_s)
+        if now < opens or now > closes:
             continue
         retry_at = _parse_iso(data.get("auto_join_next_retry"))
         if retry_at is not None and now < retry_at:

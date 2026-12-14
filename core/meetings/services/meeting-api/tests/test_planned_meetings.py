@@ -281,6 +281,21 @@ def test_patch_spawn_replaces_and_null_clears():
 
 # ---- dedup_group (Aimable AIM-2233): one auto-join bot per meeting per group -------------
 
+def test_join_offset_is_stored_and_patchable():
+    client, _, _ = _client()
+    r = client.post("/meetings", json={"scheduled_at": AT, "meeting_url": URL,
+                                       "join_offset_s": 120}, headers=H)
+    assert r.status_code == 201 and r.json()["data"]["join_offset_s"] == 120
+    mid = r.json()["id"]
+    r = client.patch(f"/meetings/{mid}", json={"join_offset_s": -60}, headers=H)
+    assert r.status_code == 200 and r.json()["data"]["join_offset_s"] == -60
+    r = client.patch(f"/meetings/{mid}", json={"join_offset_s": None}, headers=H)
+    assert r.status_code == 200 and "join_offset_s" not in r.json()["data"]
+    for bad in ("120", 1.5, True, 901):
+        r = client.post("/meetings", json={"meeting_url": URL + "x", "join_offset_s": bad}, headers=H)
+        assert r.status_code == 422, bad
+
+
 def test_dedup_group_is_stored_normalized_and_patchable():
     client, _, _ = _client()
     r = client.post("/meetings", json={"scheduled_at": AT, "meeting_url": URL,

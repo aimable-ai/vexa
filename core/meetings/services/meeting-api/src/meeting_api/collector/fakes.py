@@ -381,7 +381,8 @@ class InMemoryTranscriptStore:
                                      calendar_source=None,
                                      workspace_source=None, attendees=None,
                                      auto_join_last_attempt=None,
-                                     auto_join_error=None, spawn=None, dedup_group=None):
+                                     auto_join_error=None, spawn=None, dedup_group=None,
+                                     join_offset_s=None):
         if self._dup_non_terminal(user_id, platform, native_meeting_id):
             return {"error": "duplicate"}
         data: dict = {"auto_join": bool(auto_join)}
@@ -412,6 +413,8 @@ class InMemoryTranscriptStore:
             data["spawn"] = spawn
         if dedup_group:
             data["dedup_group"] = dedup_group
+        if join_offset_s is not None:
+            data["join_offset_s"] = join_offset_s
         mid = self.seed_meeting(
             user_id=user_id, platform=platform, native_meeting_id=native_meeting_id,
             status="scheduled" if scheduled_at else "idle",
@@ -502,6 +505,10 @@ class InMemoryTranscriptStore:
                 data["dedup_group"] = updates["dedup_group"]
             else:
                 data.pop("dedup_group", None)
+        if "join_offset_s" in updates:
+            data.pop("join_offset_s", None)
+            if updates["join_offset_s"] is not None:
+                data["join_offset_s"] = updates["join_offset_s"]
         if "calendar_uid" in updates:
             if updates["calendar_uid"]:
                 data["calendar_uid"] = updates["calendar_uid"]

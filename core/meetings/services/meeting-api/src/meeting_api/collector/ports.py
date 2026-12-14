@@ -164,6 +164,7 @@ class TranscriptStore(Protocol):
         auto_join_error: Optional[str] = None,
         spawn: Optional[dict] = None,
         dedup_group: Optional[str] = None,
+        join_offset_s: Optional[int] = None,
     ) -> dict:
         """Create a PLANNED meeting row — status ``scheduled`` (when ``scheduled_at`` is set) or
         ``idle`` — with NO bot spawned. Link-less plans use ``platform='unknown'`` +

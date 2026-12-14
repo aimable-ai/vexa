@@ -263,6 +263,26 @@ def test_due_rows_window_edges():
                           "native_meeting_id": NID, "data": {}}], now=NOW)
 
 
+def test_join_offset_moves_the_moment_the_bot_is_in_the_meeting():
+    """AIM-3131: ``join_offset_s`` is when the bot should be in the meeting; it sets out the lead
+    before that, and the grace window runs from that moment."""
+    def row(at, offset):
+        return {"id": 1, "user_id": USER, "platform": PLAT, "native_meeting_id": NID,
+                "data": {"scheduled_at": at.isoformat(), "join_offset_s": offset}}
+    # +120 with a 120 s lead: sets out at the start, so it is in the meeting two minutes after it.
+    assert not due_rows([row(NOW + timedelta(seconds=1), 120)], now=NOW, lead_s=120)
+    assert due_rows([row(NOW, 120)], now=NOW, lead_s=120)
+    # The grace window runs from the moved moment.
+    assert due_rows([row(NOW - timedelta(seconds=720), 120)], now=NOW, grace_s=600)
+    assert not due_rows([row(NOW - timedelta(seconds=721), 120)], now=NOW, grace_s=600)
+    # -60 with a 120 s lead: sets out three minutes before the start.
+    assert not due_rows([row(NOW + timedelta(seconds=181), -60)], now=NOW, lead_s=120)
+    assert due_rows([row(NOW + timedelta(seconds=179), -60)], now=NOW, lead_s=120)
+    # 0 is the same as no offset.
+    assert due_rows([row(NOW + timedelta(seconds=119), 0)], now=NOW, lead_s=120)
+    assert not due_rows([row(NOW + timedelta(seconds=121), 0)], now=NOW, lead_s=120)
+
+
 def test_default_lead_dispatches_two_minutes_before_the_start():
     """#1208 — the PRODUCT default: a meeting starting in 119s is due, one starting in 121s is not.
     Two minutes of lead is what puts the bot in the lobby AT the scheduled start rather than
