@@ -191,7 +191,9 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
             if "result" not in job:  # not decoded yet in an earlier window's turn: take the oldest waiting along
                 with waiting:
                     # the waiting windows nearest in length: a group pads to its longest window
-                    others = sorted((j for j in live_queue if j is not job), key=lambda j: abs(len(j["audio"]) - len(audio)))
+                    # windows with a draft together (one without empties the group's draft), then nearest in length
+                    others = sorted((j for j in live_queue if j is not job),
+                                    key=lambda j: (bool(j["draft"]) != bool(job["draft"]), abs(len(j["audio"]) - len(audio))))
                     group = [job] + others[:LIVE_GROUP - 1]
                     live_queue[:] = [j for j in live_queue if all(j is not g for g in group)]  # by identity: jobs hold arrays
                 try:
@@ -288,7 +290,7 @@ def _transcribe(audios: list[np.ndarray], hotwords: list[str], languages: list[s
             def decode(rows, drafts_=None, **kw):  # on the encoder output above, not a second encoder pass
                 e = type(enc)(last_hidden_state=enc.last_hidden_state[rows], attention_mask=enc.attention_mask[rows])
                 ids = sub["decoder_input_ids"][rows]
-                prefix = _draft_prefix(e, ids, drafts_) if drafts_ else None
+                prefix = _draft_prefix(e, ids, drafts_) if drafts_ and beams == 1 else None  # greedy only: beams may start otherwise
                 if prefix is not None:
                     ids = torch.cat([ids, prefix], 1)
                 return _texts(model.generate(encoder_outputs=e, attention_mask=sub["attention_mask"][rows],
@@ -404,7 +406,9 @@ async def transcriptions(file: UploadFile = File(...), hotwords: str | None = Fo
 
     def run():
         acct.gpu = acct.wait = 0.0
-        return transcribe(audio, hotwords or "", language or DEFAULT_LANGUAGE, model_name == LIVE_MODEL), acct.gpu, acct.wait
+        # a language Cohere doesn't know is detected instead: it would fail the whole live group
+        lang = language or DEFAULT_LANGUAGE
+        return transcribe(audio, hotwords or "", lang if lang in _LID_LANGS else None, model_name == LIVE_MODEL), acct.gpu, acct.wait
 
     result, held, waited = await asyncio.to_thread(run)
     # gpu = time holding the GPU, waited = time queued behind other requests (load monitor on pii reads both)
