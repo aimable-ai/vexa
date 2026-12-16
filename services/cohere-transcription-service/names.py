@@ -79,18 +79,25 @@ def fuzzy_proposals(words, phrases, surf, fuzzy_min: float = FUZZY_MIN):
                 spans.append(ws[start:k + 1])
         for span in spans:
             targets[" ".join(surf.get(norm(w), w) for w in span)] = "".join(norm(w) for w in span)
-    tk = {nm: skel(t) for nm, t in targets.items()}
+    tk = {nm: skel(t) for nm, t in targets.items() if len(skel(t).lstrip("V")) >= 2}  # shorter: too short to judge
+    normed = {nm: " ".join(norm(x) for x in nm.split()) for nm in tk}
     for n in (1, 2, 3):
         for i in range(len(words) - n + 1):
             s = "".join(a[i:i + n])
             if not s or any(x in terms for x in a[i:i + n]):
                 continue
             ks = skel(s)
+            if len(ks.lstrip("V")) < 2:
+                continue
             for nm, kt in tk.items():
-                if len(kt.lstrip("V")) < 2 or len(ks.lstrip("V")) < 2 or _same(a[i:i + n], nm):  # too short to judge
+                if " ".join(a[i:i + n]) == normed[nm]:
                     continue
-                sk = difflib.SequenceMatcher(a=ks, b=kt, autojunk=False).ratio()
-                ch = difflib.SequenceMatcher(a=s, b=targets[nm], autojunk=False).ratio()
+                msk = difflib.SequenceMatcher(a=ks, b=kt, autojunk=False)
+                mch = difflib.SequenceMatcher(a=s, b=targets[nm], autojunk=False)
+                # difflib's upper bounds first: most spans can't reach fuzzy_min, and the full ratio is the slow part
+                if max(msk.real_quick_ratio(), mch.real_quick_ratio()) < fuzzy_min or max(msk.quick_ratio(), mch.quick_ratio()) < fuzzy_min:
+                    continue
+                sk, ch = msk.ratio(), mch.ratio()
                 if ks[0] != kt[0] and ch < 0.6:
                     continue
                 if max(sk, ch) >= fuzzy_min:

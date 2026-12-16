@@ -185,7 +185,9 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
         with gpu_turn(True):
             if "result" not in job:  # not decoded yet in an earlier window's turn: take the oldest waiting along
                 with waiting:
-                    group = [job] + [j for j in live_queue if j is not job][:LIVE_GROUP - 1]
+                    # the waiting windows nearest in length: a group pads to its longest window
+                    others = sorted((j for j in live_queue if j is not job), key=lambda j: abs(len(j["audio"]) - len(audio)))
+                    group = [job] + others[:LIVE_GROUP - 1]
                     live_queue[:] = [j for j in live_queue if all(j is not g for g in group)]  # by identity: jobs hold arrays
                 try:
                     results = _transcribe_live(group)
@@ -284,7 +286,9 @@ def _transcribe(audios: list[np.ndarray], hotwords: list[str], languages: list[s
             final.append(text)
         # word times for this batch now, so the alignment scores never pile up
         with step():
-            al = model.get_alignment_logits(enc, sub["input_features"], sub["attention_mask"])
+            # live: the CTC head's 80 ms times are enough for the bot's segment ends; recordings refine with the boundary head
+            al = (model.get_word_timestamp_logits(enc) if live else
+                  model.get_alignment_logits(enc, sub["input_features"], sub["attention_mask"]))
             ts = proc.align_word_timestamps(final, al, sub["attention_mask"], language=[languages[a] for a in owner])
         for k, a in enumerate(owner):
             o = out[a]
