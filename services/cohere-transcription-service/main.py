@@ -66,6 +66,7 @@ waiting = threading.Condition()
 live_waiting = 0
 live_queue: list[dict] = []  # live windows not yet decoded, oldest first
 GPU_SHARE_MAX = float(os.getenv("GPU_SHARE_MAX", "0.8"))  # under overload, leave the PII service the rest of the GPU
+RECORDING_MAX_WAIT = float(os.getenv("RECORDING_MAX_WAIT", "2"))  # seconds a recording step gives way to live windows
 holds: deque = deque()  # (start, end) of our GPU turns in the last 10 s
 
 
@@ -75,14 +76,14 @@ acct = threading.local()  # per request (one thread each): seconds holding the G
 @contextmanager
 def gpu_turn(live: bool):
     """One user of the GPU at a time. Live windows go first: a recording waits before each GPU step while any live
-    window is waiting."""
+    window is waiting, but at most RECORDING_MAX_WAIT, so a recording still finishes under constant live load."""
     global live_waiting
     t = time.time()
     with waiting:
         if live:
             live_waiting += 1
         else:
-            waiting.wait_for(lambda: live_waiting == 0)
+            waiting.wait_for(lambda: live_waiting == 0, timeout=RECORDING_MAX_WAIT)
     gpu.acquire()
     now = time.time()
     while holds and holds[0][1] < now - 10:
