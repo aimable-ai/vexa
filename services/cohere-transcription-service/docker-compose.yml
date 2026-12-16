@@ -7,6 +7,7 @@ services:
       - API_TOKEN=${API_TOKEN:?set API_TOKEN}
       - HF_TOKEN=${HF_TOKEN:-}
       - HF_HOME=/models
+      - TORCHINDUCTOR_CACHE_DIR=/models/inductor  # compiled live decode survives restarts
       - NAME_BONUS=${NAME_BONUS:-10}
       - LIVE_FUZZY_MIN=${LIVE_FUZZY_MIN:-0.8}
       - CHUNKS_PER_BATCH=${CHUNKS_PER_BATCH:-4}

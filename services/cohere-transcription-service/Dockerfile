@@ -1,7 +1,8 @@
 # torch + torchaudio (word times use torchaudio's forced alignment) with CUDA
 FROM pytorch/pytorch:2.9.1-cuda12.8-cudnn9-runtime
 
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg curl && rm -rf /var/lib/apt/lists/*
+# gcc, g++: torch.compile builds its kernels (live decode) with them
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg curl gcc g++ && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt

@@ -19,7 +19,7 @@ from contextlib import contextmanager, nullcontext
 import numpy as np
 import torch
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor, LogitsProcessorList
+from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor, CompileConfig, LogitsProcessorList
 
 import names
 import silence
@@ -59,6 +59,10 @@ _LID_IDS = torch.tensor(
     dtype=torch.long, device=DEVICE,
 )
 LIVE_MODEL = "cohere-live"  # the bot's `model` for live windows
+# Live windows decode on a static cache with a compiled decoder step (CUDA only; MPS can't compile this model):
+# the step is mostly launch overhead, so this ~1.7x faster per window on pii. Recordings stay eager (NameBoost).
+# No CUDA graphs: they gain nothing here and must be recorded in one thread, while each request runs in its own.
+LIVE_GEN = dict(cache_implementation="static", compile_config=CompileConfig(dynamic=True, mode="default")) if DEVICE == "cuda" else {}
 LIVE_GROUP = int(os.getenv("LIVE_GROUP", "4"))  # live windows decoded together in one GPU turn
 gpu = threading.Lock()
 recordings = threading.Lock()  # one post-meeting recording at a time (live windows still go first)
@@ -252,7 +256,8 @@ def _transcribe(audios: list[np.ndarray], hotwords: list[str], languages: list[s
             def decode(rows, **kw):  # on the encoder output above, not a second encoder pass
                 e = type(enc)(last_hidden_state=enc.last_hidden_state[rows], attention_mask=enc.attention_mask[rows])
                 return _texts(model.generate(encoder_outputs=e, attention_mask=sub["attention_mask"][rows],
-                                             decoder_input_ids=sub["decoder_input_ids"][rows], num_beams=beams, **kw))
+                                             decoder_input_ids=sub["decoder_input_ids"][rows], num_beams=beams,
+                                             **(LIVE_GEN | warm_up if live else {}), **kw))
             base = decode(list(range(len(owner))))
         redo = [k for k, t in enumerate(base) if looped(t)]
         if redo:  # decode again without repeated 4-grams: a silent chunk then comes out empty or short
@@ -311,6 +316,22 @@ def _transcribe(audios: list[np.ndarray], hotwords: list[str], languages: list[s
     return results
 
 
+warm_up: dict = {}  # generate options while compiling at start
+
+
+def _compile_live() -> None:
+    """Compile the live decode before serving (~1-2 min), not on a meeting's first windows. Silence would end at once,
+    so each warm-up decode is held to 16 tokens; three batch shapes make the compiled step dynamic."""
+    if not LIVE_GEN:
+        return
+    t = time.time()
+    warm_up["min_new_tokens"] = 16
+    for n, secs in ((1, 2), (4, 10), (2, 30)):
+        _transcribe([np.zeros(secs * SAMPLE_RATE, dtype=np.float32)] * n, [""] * n, ["nl"] * n, True, nullcontext)
+    warm_up.clear()
+    logger.info("live decode compiled in %.0f s", time.time() - t)
+
+
 def _sentences(words: list[dict]) -> list[dict]:
     """One segment per sentence."""
     out, cur = [], []
@@ -351,4 +372,5 @@ async def transcriptions(file: UploadFile = File(...), hotwords: str | None = Fo
 
 if __name__ == "__main__":
     import uvicorn
+    _compile_live()
     uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
