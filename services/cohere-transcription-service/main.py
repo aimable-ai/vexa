@@ -58,10 +58,12 @@ _LID_IDS = torch.tensor(
     dtype=torch.long, device=DEVICE,
 )
 LIVE_MODEL = "cohere-live"  # the bot's `model` for live windows
+LIVE_GROUP = int(os.getenv("LIVE_GROUP", "4"))  # live windows decoded together in one GPU turn
 gpu = threading.Lock()
 recordings = threading.Lock()  # one post-meeting recording at a time (live windows still go first)
 waiting = threading.Condition()
 live_waiting = 0
+live_queue: list[dict] = []  # live windows not yet decoded, oldest first
 
 
 acct = threading.local()  # per request (one thread each): seconds holding the GPU and seconds waiting for it
@@ -162,21 +164,39 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
     A live window keeps the GPU for its whole (short) run; a recording gives way between its GPU steps, and is
     transcribed without its long stretches of silence or noise; speech that got no words is decoded again (silence.py)."""
     if live:
+        job = {"audio": audio, "hotwords": hotwords, "language": language}
+        with waiting:
+            live_queue.append(job)
         with gpu_turn(True):
-            return _transcribe(audio, hotwords, language, True, nullcontext)
+            if "result" not in job:  # not decoded yet in an earlier window's turn: take the oldest waiting along
+                with waiting:
+                    group = [job] + [j for j in live_queue if j is not job][:LIVE_GROUP - 1]
+                    for j in group:
+                        live_queue.remove(j)
+                try:
+                    results = _transcribe_live(group)
+                except Exception:  # one bad window must not fail the others: they get their own turn
+                    if len(group) == 1:
+                        raise
+                    with waiting:
+                        live_queue[:0] = group[1:]
+                    group, results = [job], _transcribe_live([job])
+                for j, r in zip(group, results):
+                    j["result"] = r
+        return job["result"]
     t = time.time()
     with recordings:
         acct.wait = getattr(acct, "wait", 0.0) + time.time() - t  # waiting for the recording before this one
         talk = silence.speech(audio, SAMPLE_RATE)
         kept, pieces = silence.cut(audio, silence.keep_spans(talk, len(audio), SAMPLE_RATE), SAMPLE_RATE)
-        result = _transcribe(kept, hotwords, language, False, lambda: gpu_turn(False))
+        result = _transcribe([kept], [hotwords], [language], False, lambda: gpu_turn(False))[0]
         words = _on_recording_clock(result, pieces)
         again = silence.missed(talk, words, len(audio), SAMPLE_RATE)
         if again:  # speech Cohere returned no words for, decoded again on its own
             extra, pieces = silence.cut(audio, again, SAMPLE_RATE)
             # Reuse Pass 1's detected language so short (<4 s) missed stretches never hallucinate another language.
             pass2_lang = language or (result["language"] if (result.get("language_probability") or 0.0) >= 0.5 else None)
-            more = _transcribe(extra, hotwords, pass2_lang, False, lambda: gpu_turn(False))
+            more = _transcribe([extra], [hotwords], [pass2_lang], False, lambda: gpu_turn(False))[0]
             extra_words = silence.new_words_only(_on_recording_clock(more, pieces), words)
             words = sorted(words + extra_words, key=lambda w: w["start"])
             result["name_swaps"] += more["name_swaps"]
@@ -188,6 +208,10 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
     return result
 
 
+def _transcribe_live(group: list[dict]) -> list[dict]:
+    return _transcribe([j["audio"] for j in group], [j["hotwords"] for j in group], [j["language"] for j in group], True, nullcontext)
+
+
 def _on_recording_clock(result: dict, pieces: list[tuple[float, float]]) -> list[dict]:
     """The result's words, moved onto the recording's clock."""
     words = [w for seg in result["segments"] for w in seg["words"]]
@@ -196,75 +220,83 @@ def _on_recording_clock(result: dict, pieces: list[tuple[float, float]]) -> list
 
 
 @torch.inference_mode()
-def _transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: bool, step) -> dict:
+def _transcribe(audios: list[np.ndarray], hotwords: list[str], languages: list[str | None], live: bool, step) -> list[dict]:
+    """One result per audio. A recording comes alone, in batches of its chunks; live windows come grouped, all in one batch."""
     beams = LIVE_BEAMS if live else BEAMS
-    phrases, _ = names.hint_terms(hotwords)
-    inp = proc.apply_transcription_request(audio, language=language)
-    n_chunks = len(inp["audio_chunk_index"])
+    phrases, _ = names.hint_terms(hotwords[0])  # the boosted decode is for recordings, which come alone
+    inp = proc.apply_transcription_request(audios, language=languages)
+    index = inp["audio_chunk_index"]  # (audio, chunk) of each row
+    per_batch = max(CHUNKS_PER_BATCH, LIVE_GROUP) if live else CHUNKS_PER_BATCH
     hop = proc.feature_extractor.hop_length / proc.feature_extractor.sampling_rate
-    texts, words, swaps, offset = [], [], 0, 0.0
-    lang_votes: dict[str, float] = {}
-    lang_prob_sum: dict[str, float] = {}
-    for b in range(0, n_chunks, CHUNKS_PER_BATCH):
+    out = [{"texts": [], "words": [], "swaps": 0, "offset": 0.0, "votes": {}, "probs": {}} for _ in audios]
+    for b in range(0, len(index), per_batch):
+        owner = [a for a, _ in index[b:b + per_batch]]
         with step():
-            sub = {k: (v[b:b + CHUNKS_PER_BATCH].to(DEVICE, dtype=model.dtype) if torch.is_floating_point(v) else v[b:b + CHUNKS_PER_BATCH].to(DEVICE))
+            sub = {k: (v[b:b + per_batch].to(DEVICE, dtype=model.dtype) if torch.is_floating_point(v) else v[b:b + per_batch].to(DEVICE))
                    for k, v in inp.items() if k != "audio_chunk_index"}
             enc = model.model.encoder(sub["input_features"], attention_mask=sub["attention_mask"], output_hidden_states=True)
-            batch_lid = _detect_languages(enc) if language is None else []
-            base = _texts(model.generate(**sub, num_beams=beams))
+            lid = _detect_languages(enc) if None in languages else []
+
+            def decode(rows, **kw):  # on the encoder output above, not a second encoder pass
+                e = type(enc)(last_hidden_state=enc.last_hidden_state[rows], attention_mask=enc.attention_mask[rows])
+                return _texts(model.generate(encoder_outputs=e, attention_mask=sub["attention_mask"][rows],
+                                             decoder_input_ids=sub["decoder_input_ids"][rows], num_beams=beams, **kw))
+            base = decode(list(range(len(owner))))
         redo = [k for k, t in enumerate(base) if looped(t)]
         if redo:  # decode again without repeated 4-grams: a silent chunk then comes out empty or short
             with step():
-                for k, t in zip(redo, _texts(model.generate(**{n: v[redo] for n, v in sub.items()}, num_beams=beams, no_repeat_ngram_size=4))):
+                for k, t in zip(redo, decode(redo, no_repeat_ngram_size=4)):
                     base[k] = t
             logger.info("%d looping chunk(s) decoded again", len(redo))
         boosted = [""] * len(base)
         rows = [k for k, t in enumerate(base) if t and k not in redo]  # no name proposals on silent or looping chunks
         if rows and phrases and not live:
             with step():
-                ss = {k: v[rows] for k, v in sub.items()}
-                lp = NameBoost(tok, phrases, ss["decoder_input_ids"].shape[1], BOOST_ALPHA, DEVICE)
-                for k, t in zip(rows, _texts(model.generate(**ss, num_beams=beams, logits_processor=LogitsProcessorList([lp])))):
+                lp = NameBoost(tok, phrases, sub["decoder_input_ids"].shape[1], BOOST_ALPHA, DEVICE)
+                for k, t in zip(rows, decode(rows, logits_processor=LogitsProcessorList([lp]))):
                     boosted[k] = t
         final = []
         for k, text in enumerate(base):
-            cands = names.candidates(text, boosted[k], hotwords or "", LIVE_FUZZY_MIN if live else names.FUZZY_MIN)
+            cands = names.candidates(text, boosted[k], hotwords[owner[k]] or "", LIVE_FUZZY_MIN if live else names.FUZZY_MIN)
             if cands:
                 split = text.split()
                 with step():
                     sc = _scores(enc, k, sub["decoder_input_ids"][k].tolist(), [text] + [names.apply(split, c) for c in cands])
                 text, log = names.choose(text, cands, sc[0], sc[1:], NAME_BONUS)
-                swaps += len(log)
+                out[owner[k]]["swaps"] += len(log)
             final.append(text)
-        # word times for this batch now (one audio of its chunks), so the alignment scores never pile up
+        # word times for this batch now, so the alignment scores never pile up
         with step():
             al = model.get_alignment_logits(enc, sub["input_features"], sub["attention_mask"])
-            ts = proc.align_word_timestamps(final, al, sub["attention_mask"], language=language, audio_chunk_index=[(0, k) for k in range(len(final))])[0]
-        words += [{"word": " " + w["text"], "start": round(offset + w["timestamp"][0], 2), "end": round(offset + w["timestamp"][1], 2)}
-                  for w in ts["chunks"]]
-        offset += float(sub["attention_mask"].sum()) * hop
-        if batch_lid:
-            for (lg, pr), txt in zip(batch_lid, final):
-                wcount = len(txt.split())
-                if wcount:
-                    lang_votes[lg] = lang_votes.get(lg, 0.0) + wcount
-                    lang_prob_sum[lg] = lang_prob_sum.get(lg, 0.0) + wcount * pr
-        texts += final
-    if language is not None:
-        det_lang, det_prob = language, 1.0
-    elif lang_votes:
-        det_lang = max(lang_votes, key=lang_votes.get)
-        det_prob = lang_prob_sum[det_lang] / lang_votes[det_lang]
-    else:
-        det_lang, det_prob = None, 0.0
-    return {
-        "text": " ".join(t for t in texts if t),
-        "language": det_lang,
-        "language_probability": round(det_prob, 4),
-        "duration": round(len(audio) / SAMPLE_RATE, 2),
-        "segments": _sentences(words),
-        "name_swaps": swaps,
-    }
+            ts = proc.align_word_timestamps(final, al, sub["attention_mask"], language=[languages[a] for a in owner])
+        for k, a in enumerate(owner):
+            o = out[a]
+            o["words"] += [{"word": " " + w["text"], "start": round(o["offset"] + w["timestamp"][0], 2),
+                            "end": round(o["offset"] + w["timestamp"][1], 2)} for w in ts[k]["chunks"]]
+            o["offset"] += float(sub["attention_mask"][k].sum()) * hop
+            o["texts"].append(final[k])
+            if lid and languages[a] is None and (wcount := len(final[k].split())):
+                lg, pr = lid[k]
+                o["votes"][lg] = o["votes"].get(lg, 0.0) + wcount
+                o["probs"][lg] = o["probs"].get(lg, 0.0) + wcount * pr
+    results = []
+    for audio, language, o in zip(audios, languages, out):
+        if language is not None:
+            det_lang, det_prob = language, 1.0
+        elif o["votes"]:
+            det_lang = max(o["votes"], key=o["votes"].get)
+            det_prob = o["probs"][det_lang] / o["votes"][det_lang]
+        else:
+            det_lang, det_prob = None, 0.0
+        results.append({
+            "text": " ".join(t for t in o["texts"] if t),
+            "language": det_lang,
+            "language_probability": round(det_prob, 4),
+            "duration": round(len(audio) / SAMPLE_RATE, 2),
+            "segments": _sentences(o["words"]),
+            "name_swaps": o["swaps"],
+        })
+    return results
 
 
 def _sentences(words: list[dict]) -> list[dict]:
