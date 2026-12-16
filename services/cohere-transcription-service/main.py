@@ -13,6 +13,7 @@ import subprocess
 import zlib
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager, nullcontext
 
 import numpy as np
@@ -64,6 +65,8 @@ recordings = threading.Lock()  # one post-meeting recording at a time (live wind
 waiting = threading.Condition()
 live_waiting = 0
 live_queue: list[dict] = []  # live windows not yet decoded, oldest first
+GPU_SHARE_MAX = float(os.getenv("GPU_SHARE_MAX", "0.8"))  # under overload, leave the PII service the rest of the GPU
+holds: deque = deque()  # (start, end) of our GPU turns in the last 10 s
 
 
 acct = threading.local()  # per request (one thread each): seconds holding the GPU and seconds waiting for it
@@ -81,6 +84,12 @@ def gpu_turn(live: bool):
         else:
             waiting.wait_for(lambda: live_waiting == 0)
     gpu.acquire()
+    now = time.time()
+    while holds and holds[0][1] < now - 10:
+        holds.popleft()
+    busy = sum(e - max(s, now - 10) for s, e in holds)
+    if busy > GPU_SHARE_MAX * 10:  # rest so these 10 s plus the rest stay at the cap
+        time.sleep(busy / GPU_SHARE_MAX - 10)
     held = time.time(); acct.wait = getattr(acct, "wait", 0.0) + held - t
     if live:
         with waiting:
@@ -89,6 +98,7 @@ def gpu_turn(live: bool):
     try:
         yield
     finally:
+        holds.append((held, time.time()))
         gpu.release()
         acct.gpu = getattr(acct, "gpu", 0.0) + time.time() - held
 app = FastAPI(title="Cohere transcription service", docs_url=None, redoc_url=None)
@@ -171,16 +181,17 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
             if "result" not in job:  # not decoded yet in an earlier window's turn: take the oldest waiting along
                 with waiting:
                     group = [job] + [j for j in live_queue if j is not job][:LIVE_GROUP - 1]
-                    for j in group:
-                        live_queue.remove(j)
+                    live_queue[:] = [j for j in live_queue if all(j is not g for g in group)]  # by identity: jobs hold arrays
                 try:
                     results = _transcribe_live(group)
                 except Exception:  # one bad window must not fail the others: they get their own turn
                     if len(group) == 1:
                         raise
+                    logger.warning("live group of %d failed, each window decoded on its own", len(group), exc_info=True)
                     with waiting:
                         live_queue[:0] = group[1:]
-                    group, results = [job], _transcribe_live([job])
+                    group, results = [job], None
+                results = results or _transcribe_live(group)
                 for j, r in zip(group, results):
                     j["result"] = r
         return job["result"]
