@@ -326,10 +326,15 @@ def _compile_live() -> None:
         return
     t = time.time()
     warm_up["min_new_tokens"] = 16
-    for n, secs in ((1, 2), (4, 10), (2, 30)):
-        _transcribe([np.zeros(secs * SAMPLE_RATE, dtype=np.float32)] * n, [""] * n, ["nl"] * n, True, nullcontext)
-    warm_up.clear()
-    logger.info("live decode compiled in %.0f s", time.time() - t)
+    try:
+        for n, secs in ((1, 2), (4, 10), (2, 30)):
+            _transcribe([np.zeros(secs * SAMPLE_RATE, dtype=np.float32)] * n, [""] * n, ["nl"] * n, True, nullcontext)
+        logger.info("live decode compiled in %.0f s", time.time() - t)
+    except Exception:  # serve anyway: live decodes uncompiled, recordings never use this
+        logger.exception("compiling the live decode failed, live windows decode uncompiled")
+        LIVE_GEN.clear()
+    finally:
+        warm_up.clear()
 
 
 def _sentences(words: list[dict]) -> list[dict]:
