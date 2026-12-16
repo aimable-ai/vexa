@@ -13,7 +13,7 @@ import subprocess
 import zlib
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import contextmanager, nullcontext
 
 import numpy as np
@@ -69,6 +69,9 @@ recordings = threading.Lock()  # one post-meeting recording at a time (live wind
 waiting = threading.Condition()
 live_waiting = 0
 live_queue: list[dict] = []  # live windows not yet decoded, oldest first
+# Speculative live decode: the bot resends a speaker's window from the same start every ~2 s, so its first second is
+# byte-identical to the previous window's. That window's text is the draft; the model checks it in one pass.
+drafts: OrderedDict = OrderedDict()  # first second of a live window -> its last text
 GPU_SHARE_MAX = float(os.getenv("GPU_SHARE_MAX", "0.8"))  # under overload, leave the PII service the rest of the GPU
 RECORDING_MAX_WAIT = float(os.getenv("RECORDING_MAX_WAIT", "2"))  # seconds a recording step gives way to live windows
 holds: deque = deque()  # (start, end) of our GPU turns in the last 10 s
@@ -179,8 +182,10 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
     A live window keeps the GPU for its whole (short) run; a recording gives way between its GPU steps, and is
     transcribed without its long stretches of silence or noise; speech that got no words is decoded again (silence.py)."""
     if live:
-        job = {"audio": audio, "hotwords": hotwords, "language": language}
+        key = hash(audio[:SAMPLE_RATE].tobytes()) if len(audio) > SAMPLE_RATE else None
+        job = {"audio": audio, "hotwords": hotwords, "language": language, "key": key}
         with waiting:
+            job["draft"] = drafts.get(key, "")
             live_queue.append(job)
         with gpu_turn(True):
             if "result" not in job:  # not decoded yet in an earlier window's turn: take the oldest waiting along
@@ -199,8 +204,13 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
                         live_queue[:0] = group[1:]
                     group, results = [job], None
                 results = results or _transcribe_live(group)
-                for j, r in zip(group, results):
-                    j["result"] = r
+                with waiting:
+                    for j, r in zip(group, results):
+                        j["result"] = r
+                        if j["key"] is not None:
+                            drafts[j["key"]] = r["text"]; drafts.move_to_end(j["key"])
+                    while len(drafts) > 1000:
+                        drafts.popitem(last=False)
         return job["result"]
     t = time.time()
     with recordings:
@@ -227,7 +237,8 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
 
 
 def _transcribe_live(group: list[dict]) -> list[dict]:
-    return _transcribe([j["audio"] for j in group], [j["hotwords"] for j in group], [j["language"] for j in group], True, nullcontext)
+    return _transcribe([j["audio"] for j in group], [j["hotwords"] for j in group], [j["language"] for j in group], True, nullcontext,
+                       [j["draft"] for j in group])
 
 
 def _on_recording_clock(result: dict, pieces: list[tuple[float, float]]) -> list[dict]:
@@ -238,7 +249,26 @@ def _on_recording_clock(result: dict, pieces: list[tuple[float, float]]) -> list
 
 
 @torch.inference_mode()
-def _transcribe(audios: list[np.ndarray], hotwords: list[str], languages: list[str | None], live: bool, step) -> list[dict]:
+def _draft_prefix(e, prompt: torch.Tensor, texts: list[str]) -> torch.Tensor | None:
+    """The start of each draft text that greedy decoding would write anyway (one teacher-forced pass), cut to the
+    shortest such start in the group so the group continues from one length; None when nothing is reusable."""
+    ids = [tok(t, add_special_tokens=False).input_ids for t in texts]
+    n, P = prompt.shape; L = max(map(len, ids))
+    if not L or not all(ids):
+        return None
+    full = torch.full((n, P + L), tok.pad_token_id, dtype=torch.long, device=DEVICE)
+    mask = torch.zeros((n, P + L), dtype=torch.long, device=DEVICE)
+    full[:, :P] = prompt; mask[:, :P] = 1
+    for k, d in enumerate(ids):
+        full[k, P:P + len(d)] = torch.tensor(d, device=DEVICE); mask[k, :P + len(d)] = 1
+    pred = model(encoder_outputs=e, decoder_input_ids=full, decoder_attention_mask=mask).logits[:, P - 1:-1].argmax(-1).cpu()
+    keep = min(next((i for i, t in enumerate(d) if pred[k, i].item() != t), len(d)) for k, d in enumerate(ids))
+    return full[:, P:P + keep] if keep else None
+
+
+@torch.inference_mode()
+def _transcribe(audios: list[np.ndarray], hotwords: list[str], languages: list[str | None], live: bool, step,
+                draft: list[str] | None = None) -> list[dict]:
     """One result per audio. A recording comes alone, in batches of its chunks; live windows come grouped, all in one batch."""
     beams = LIVE_BEAMS if live else BEAMS
     phrases, _ = names.hint_terms(hotwords[0])  # the boosted decode is for recordings, which come alone
@@ -255,12 +285,16 @@ def _transcribe(audios: list[np.ndarray], hotwords: list[str], languages: list[s
             enc = model.model.encoder(sub["input_features"], attention_mask=sub["attention_mask"], output_hidden_states=True)
             lid = _detect_languages(enc) if None in languages else []
 
-            def decode(rows, **kw):  # on the encoder output above, not a second encoder pass
+            def decode(rows, drafts_=None, **kw):  # on the encoder output above, not a second encoder pass
                 e = type(enc)(last_hidden_state=enc.last_hidden_state[rows], attention_mask=enc.attention_mask[rows])
+                ids = sub["decoder_input_ids"][rows]
+                prefix = _draft_prefix(e, ids, drafts_) if drafts_ else None
+                if prefix is not None:
+                    ids = torch.cat([ids, prefix], 1)
                 return _texts(model.generate(encoder_outputs=e, attention_mask=sub["attention_mask"][rows],
-                                             decoder_input_ids=sub["decoder_input_ids"][rows], num_beams=beams,
+                                             decoder_input_ids=ids, num_beams=beams,
                                              **(LIVE_GEN | warm_up if live else {}), **kw))
-            base = decode(list(range(len(owner))))
+            base = decode(list(range(len(owner))), [draft[a] for a in owner] if live and draft and len(index) == len(audios) else None)
         redo = [k for k, t in enumerate(base) if looped(t)]
         if redo:  # decode again without repeated 4-grams: a silent chunk then comes out empty or short
             with step():
