@@ -64,17 +64,22 @@ waiting = threading.Condition()
 live_waiting = 0
 
 
+acct = threading.local()  # per request (one thread each): seconds holding the GPU and seconds waiting for it
+
+
 @contextmanager
 def gpu_turn(live: bool):
     """One user of the GPU at a time. Live windows go first: a recording waits before each GPU step while any live
     window is waiting."""
     global live_waiting
+    t = time.time()
     with waiting:
         if live:
             live_waiting += 1
         else:
             waiting.wait_for(lambda: live_waiting == 0)
     gpu.acquire()
+    held = time.time(); acct.wait = getattr(acct, "wait", 0.0) + held - t
     if live:
         with waiting:
             live_waiting -= 1
@@ -83,6 +88,7 @@ def gpu_turn(live: bool):
         yield
     finally:
         gpu.release()
+        acct.gpu = getattr(acct, "gpu", 0.0) + time.time() - held
 app = FastAPI(title="Cohere transcription service", docs_url=None, redoc_url=None)
 
 
@@ -158,7 +164,9 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
     if live:
         with gpu_turn(True):
             return _transcribe(audio, hotwords, language, True, nullcontext)
+    t = time.time()
     with recordings:
+        acct.wait = getattr(acct, "wait", 0.0) + time.time() - t  # waiting for the recording before this one
         talk = silence.speech(audio, SAMPLE_RATE)
         kept, pieces = silence.cut(audio, silence.keep_spans(talk, len(audio), SAMPLE_RATE), SAMPLE_RATE)
         result = _transcribe(kept, hotwords, language, False, lambda: gpu_turn(False))
@@ -285,9 +293,15 @@ async def transcriptions(file: UploadFile = File(...), hotwords: str | None = Fo
     except subprocess.CalledProcessError as exc:
         raise HTTPException(status_code=400, detail=f"could not decode audio: {exc.stderr[:200]!r}")
     t0 = time.time()
-    result = await asyncio.to_thread(transcribe, audio, hotwords or "", language or DEFAULT_LANGUAGE, model_name == LIVE_MODEL)
-    logger.info("%.0f s audio in %.1f s, %d name swaps, language %s", len(audio) / SAMPLE_RATE, time.time() - t0,
-                result["name_swaps"], result["language"])
+
+    def run():
+        acct.gpu = acct.wait = 0.0
+        return transcribe(audio, hotwords or "", language or DEFAULT_LANGUAGE, model_name == LIVE_MODEL), acct.gpu, acct.wait
+
+    result, held, waited = await asyncio.to_thread(run)
+    # gpu = time holding the GPU, waited = time queued behind other requests (load monitor on pii reads both)
+    logger.info("%.0f s audio in %.1f s (gpu %.2f s, waited %.2f s), %d name swaps, language %s", len(audio) / SAMPLE_RATE,
+                time.time() - t0, held, waited, result["name_swaps"], result["language"])
     return result
 
 
