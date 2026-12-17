@@ -166,8 +166,8 @@ async function main(): Promise<void> {
     await biased(pcm);
     await createTranscribe(baseInv({ transcriptionServiceUrl: 'http://stt.test' }))(pcm, 'zo gezegd.');
     (globalThis as any).fetch = realFetch;
-    check('initialPrompt leads, context follows', promptParts[0] === 'Aimable, Bolsius, Roundtable zo gezegd.', JSON.stringify(promptParts[0]));
-    check('initialPrompt alone when no context', promptParts[1] === 'Aimable, Bolsius, Roundtable', JSON.stringify(promptParts[1]));
+    check('initialPrompt leads, context follows', promptParts[0] === 'Aimable, Bolsius, Roundtable. zo gezegd.', JSON.stringify(promptParts[0]));
+    check('initialPrompt alone when no context', promptParts[1] === 'Aimable, Bolsius, Roundtable.', JSON.stringify(promptParts[1]));
     check('no initialPrompt → context alone (wire unchanged)', promptParts[2] === 'zo gezegd.', JSON.stringify(promptParts[2]));
   }
 
@@ -223,10 +223,10 @@ async function main(): Promise<void> {
     await t(pcm);
     await createTranscribe(baseInv({ transcriptionServiceUrl: 'http://stt.test' }), () => ['Ludger Visser'])(pcm, 'zo gezegd.');
     (globalThis as any).fetch = realFetch;
-    check('no names yet → prompt unchanged', promptParts[0] === 'Aimable, Bolsius zo gezegd.', JSON.stringify(promptParts[0]));
-    check('names after the bias, before the context', promptParts[1] === 'Aimable, Bolsius, Joost van Bruggen, MavenBlue, Ludger Visser zo gezegd.', JSON.stringify(promptParts[1]));
-    check('names close the prompt when there is no context', promptParts[2] === 'Aimable, Bolsius, Joost van Bruggen, MavenBlue, Ludger Visser', JSON.stringify(promptParts[2]));
-    check('names without a bias lead the prompt', promptParts[3] === 'Ludger Visser zo gezegd.', JSON.stringify(promptParts[3]));
+    check('no names yet → prompt unchanged', promptParts[0] === 'Aimable, Bolsius. zo gezegd.', JSON.stringify(promptParts[0]));
+    check('names after the bias, before the context', promptParts[1] === 'Aimable, Bolsius, Joost van Bruggen, MavenBlue, Ludger Visser. zo gezegd.', JSON.stringify(promptParts[1]));
+    check('names close the prompt when there is no context', promptParts[2] === 'Aimable, Bolsius, Joost van Bruggen, MavenBlue, Ludger Visser.', JSON.stringify(promptParts[2]));
+    check('names without a bias lead the prompt', promptParts[3] === 'Ludger Visser. zo gezegd.', JSON.stringify(promptParts[3]));
 
     check('hint keeps the "| Org" organisation as its own term and dedupes',
       participantHint(['Joost van Bruggen | MavenBlue', 'Joost van Bruggen', 'Paul Hagg | MavenBlue', 'Anna de Vries (Bolsius)'])

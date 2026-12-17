@@ -570,7 +570,8 @@ export function createTranscribe(inv: Invocation, participantNames?: () => strin
       if (meeting && !lang) meeting.count(pcm, result);
       return result;
     }
-    const full = [hint, prompt].filter(Boolean).join(' ') || undefined;
+    // Whisper copies its prompt's style: a bare comma list drops full stops in the transcript (AIM-3174).
+    const full = [hint && `${hint}.`, prompt].filter(Boolean).join(' ') || undefined;
     const result = await client.transcribe(pcm, language, full);
     if (!isPromptEcho(result.text, full, hint)) return result;
     console.log(`[bot] stt: dropped prompt echo "${result.text.trim().slice(0, 80)}"`);
