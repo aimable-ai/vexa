@@ -7,9 +7,13 @@ services:
       - API_TOKEN=${API_TOKEN:?set API_TOKEN}
       - HF_TOKEN=${HF_TOKEN:-}
       - HF_HOME=/models
+      - TORCHINDUCTOR_CACHE_DIR=/models/inductor  # compiled live decode survives restarts
       - NAME_BONUS=${NAME_BONUS:-10}
       - LIVE_FUZZY_MIN=${LIVE_FUZZY_MIN:-0.8}
       - CHUNKS_PER_BATCH=${CHUNKS_PER_BATCH:-4}
+      - LIVE_GROUP=${LIVE_GROUP:-4}
+      - GPU_SHARE_MAX=${GPU_SHARE_MAX:-0.8}
+      - RECORDING_MAX_WAIT=${RECORDING_MAX_WAIT:-2}
       - DEFAULT_LANGUAGE=${DEFAULT_LANGUAGE:-}
       - GPU_MEMORY_GB=${GPU_MEMORY_GB:-7}
     volumes:
