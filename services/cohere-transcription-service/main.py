@@ -59,6 +59,7 @@ _LID_IDS = torch.tensor(
     dtype=torch.long, device=DEVICE,
 )
 LIVE_MODEL = "cohere-live"  # the bot's `model` for live windows
+DICTATE_MODEL = "cohere-dictate"  # dictation's final pass: a person waits for it, so a full decode ahead of recordings
 # Live windows decode on a static cache with a compiled decoder step (CUDA only; MPS can't compile this model):
 # the step is mostly launch overhead, so this ~1.7x faster per window on pii. Recordings stay eager (NameBoost).
 # No CUDA graphs: they gain nothing here and must be recorded in one thread, while each request runs in its own.
@@ -175,7 +176,7 @@ def looped(text: str) -> bool:
     return len(raw) > 40 and len(raw) / len(zlib.compress(raw)) > 2.4
 
 
-def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: bool = False) -> dict:
+def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: bool = False, dictate: bool = False) -> dict:
     """Batch: beam search, names proposed by the boosted decode and sound-alike matching. Live (short windows the bot
     resubmits every ~2 s): faster decode, sound-alike proposals only. A swap on a word cut off at the window's end
     does not reach the live transcript: the bot only confirms words two consecutive windows agree on.
@@ -214,6 +215,8 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
                     while len(drafts) > 1000:
                         drafts.popitem(last=False)
         return job["result"]
+    if dictate:  # ahead of recordings, but per GPU step so live windows still get in between
+        return _transcribe([audio], [hotwords], [language], False, lambda: gpu_turn(True))[0]
     t = time.time()
     with recordings:
         acct.wait = getattr(acct, "wait", 0.0) + time.time() - t  # waiting for the recording before this one
@@ -408,7 +411,8 @@ async def transcriptions(file: UploadFile = File(...), hotwords: str | None = Fo
         acct.gpu = acct.wait = 0.0
         # a language Cohere doesn't know is detected instead: it would fail the whole live group
         lang = language or DEFAULT_LANGUAGE
-        return transcribe(audio, hotwords or "", lang if lang in _LID_LANGS else None, model_name == LIVE_MODEL), acct.gpu, acct.wait
+        return transcribe(audio, hotwords or "", lang if lang in _LID_LANGS else None, model_name == LIVE_MODEL,
+                          model_name == DICTATE_MODEL), acct.gpu, acct.wait
 
     result, held, waited = await asyncio.to_thread(run)
     # gpu = time holding the GPU, waited = time queued behind other requests (load monitor on pii reads both)
