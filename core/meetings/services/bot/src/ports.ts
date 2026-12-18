@@ -112,7 +112,7 @@ export interface ActsSource {
 
 /** Active-phase aloneness verdict source. Missing capture fails closed inside the adapter. */
 export interface AlonenessSource {
-  onAlone(callback: () => void): () => void;
+  onAlone(callback: (reason?: 'left_alone' | 'startup_alone') => void): () => void;
 }
 
 /** recording.v1 sink — accumulates capture chunks and assembles the master. The real

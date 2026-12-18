@@ -90,9 +90,10 @@ function meetingChannelId(inv: Invocation): string | number {
  *  GENEROUS backstop (default 4h, override with BOT_MAX_ACTIVE_MS in ms). We floor it at the largest
  *  configured lifecycle timeout + 60s so it cannot undercut a more specific lifecycle verdict. */
 const DEFAULT_MAX_ACTIVE_MS = 4 * 60 * 60 * 1000; // 4 hours
+const DEFAULT_NO_ONE_JOINED_MS = 10 * 60 * 1000;
 function deriveMaxActiveMs(inv: Invocation, everyoneLeftMs: number, env: NodeJS.ProcessEnv = process.env): number {
   const al = inv.automaticLeave ?? {};
-  const noOneJoined = al.noOneJoinedTimeout ?? 600_000;
+  const noOneJoined = al.noOneJoinedTimeout ?? DEFAULT_NO_ONE_JOINED_MS;
   const waitingRoom = al.waitingRoomTimeout ?? 300_000;
   const MARGIN_MS = 60_000; // give the granular timeouts room to fire first
   const floor = Math.max(everyoneLeftMs, noOneJoined, waitingRoom) + MARGIN_MS;
@@ -231,8 +232,12 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
   const speakerStreamConfig = speakerStreamConfigFromEnv(env);
   const remoteAudioActivity = createRemoteAudioActivityTap();
   const aloneSilenceWindowMs = resolveAloneSilenceWindowMs(inv.automaticLeave?.everyoneLeftTimeout, env);
-  const aloneness = createSilenceAlonenessSource({ activity: remoteAudioActivity, windowMs: aloneSilenceWindowMs });
-  console.log(`[bot] aloneness: silence adapter enabled (window_ms=${aloneSilenceWindowMs})`);
+  const aloneness = createSilenceAlonenessSource({
+    activity: remoteAudioActivity,
+    windowMs: aloneSilenceWindowMs,
+    startupMs: inv.automaticLeave?.noOneJoinedTimeout ?? DEFAULT_NO_ONE_JOINED_MS,
+  });
+  console.log(`[bot] aloneness: silence adapter enabled (window_ms=${aloneSilenceWindowMs}, startup_ms=${inv.automaticLeave?.noOneJoinedTimeout ?? DEFAULT_NO_ONE_JOINED_MS})`);
   if (speakerStreamConfig) console.log(`[bot] speaker-stream tuning enabled: ${JSON.stringify(speakerStreamConfig)}`);
 
   try {

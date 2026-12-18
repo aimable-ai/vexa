@@ -311,7 +311,7 @@ export function createOrchestrator(inv: Invocation, deps: OrchestratorDeps) {
       return { exitCode: 1, status: 'failed', completionReason: 'join_failure' };
     }
     const stopRemoval = deps.join.onRemoval(() => signalEnd?.('evicted'));
-    const stopAloneness = deps.aloneness.onAlone(() => signalEnd?.('left_alone'));
+    const stopAloneness = deps.aloneness.onAlone((reason) => signalEnd?.(reason ?? 'left_alone'));
     const cap = opts.maxActiveMs && opts.maxActiveMs > 0
       ? setTimeout(() => signalEnd?.('max_bot_time_exceeded'), opts.maxActiveMs)
       : null;

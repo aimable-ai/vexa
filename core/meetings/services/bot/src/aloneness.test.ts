@@ -34,13 +34,14 @@ class FakeScheduler {
 const loudEnergy = 0.02;
 const quietEnergy = 0.001;
 
-function fixture(windowMs = 1_000) {
+function fixture(windowMs = 1_000, startupMs?: number) {
   const clock = new FakeClock();
   const scheduler = new FakeScheduler();
   const activity = createRemoteAudioActivityTap({ now: clock.now });
   const source = createSilenceAlonenessSource({
     activity,
     windowMs,
+    startupMs,
     now: clock.now,
     pollMs: 10,
     setInterval: scheduler.setInterval,
@@ -145,6 +146,26 @@ function fixture(windowMs = 1_000) {
   f.activity.unavailable();
   f.clock.advance(10_000); f.scheduler.tick();
   check('failed or torn-down audio tap fails closed', fired === 0);
+}
+
+// No remote track at all since admission leaves as startup_alone; one track disarms it for good.
+{
+  const empty = fixture(1_000, 5_000);
+  const reasons: (string | undefined)[] = [];
+  empty.source.onAlone((reason) => reasons.push(reason));
+  empty.clock.advance(4_999); empty.scheduler.tick();
+  check('no track before startupMs stays', reasons.length === 0);
+  empty.clock.advance(1); empty.scheduler.tick();
+  check('no track at startupMs leaves as startup_alone', reasons.join() === 'startup_alone');
+
+  const joined = fixture(1_000, 5_000);
+  const later: (string | undefined)[] = [];
+  joined.source.onAlone((reason) => later.push(reason));
+  joined.activity.ready();
+  joined.scheduler.tick();
+  joined.activity.unavailable();
+  joined.clock.advance(10_000); joined.scheduler.tick();
+  check('a track seen once never ends as startup_alone', later.length === 0);
 }
 
 // Stopping the subscription prevents a later terminal verdict.

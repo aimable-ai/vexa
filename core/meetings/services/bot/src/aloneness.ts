@@ -107,6 +107,8 @@ export function resolveAloneSilenceWindowMs(
 export function createSilenceAlonenessSource(options: {
   activity: RemoteAudioActivitySource;
   windowMs: number;
+  /** No remote audio track at all this long after onAlone (admission) → `startup_alone`. */
+  startupMs?: number;
   adapters?: readonly AlonenessAdapter[];
   now?: () => number;
   pollMs?: number;
@@ -126,6 +128,8 @@ export function createSilenceAlonenessSource(options: {
       let handle: unknown;
       let stopped = false;
       let fired = false;
+      const startedAt = now();
+      let heard = false;
 
       const stop = (): void => {
         if (stopped) return;
@@ -136,13 +140,22 @@ export function createSilenceAlonenessSource(options: {
         if (stopped || fired || adapters.length === 0) return;
         const at = now();
         const snapshot = options.activity.snapshot();
+        // An empty meeting never delivers a remote track, so silence stays 'unavailable' forever.
+        heard ||= snapshot.available;
+        if (!heard && options.startupMs !== undefined && at - startedAt >= options.startupMs) {
+          fired = true;
+          stop();
+          log(`aloneness: no remote audio since admission (startup_ms=${options.startupMs})`);
+          callback('startup_alone');
+          return;
+        }
         for (const adapter of adapters) {
           if (adapter.evaluate(snapshot, at, options.windowMs) !== 'alone') return;
         }
         fired = true;
         stop();
         log(`aloneness: silence verdict (last_remote_audio_at=${snapshot.lastRemoteAudioAt}, window_ms=${options.windowMs})`);
-        callback();
+        callback('left_alone');
       };
 
       handle = setIntervalFn(tick, pollMs);
