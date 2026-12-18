@@ -256,8 +256,18 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
         acct.wait = getattr(acct, "wait", 0.0) + time.time() - t  # waiting for the recording before this one
         talk = silence.speech(audio, SAMPLE_RATE)
         kept, pieces = silence.cut(audio, silence.keep_spans(talk, len(audio), SAMPLE_RATE), SAMPLE_RATE)
-        result = _transcribe([kept], [hotwords], [language], False, lambda: gpu_turn(False))[0]
-        words = _on_recording_clock(result, pieces)
+        if len(kept):
+            result = _transcribe([kept], [hotwords], [language], False, lambda: gpu_turn(False))[0]
+            words = _on_recording_clock(result, pieces)
+        else:
+            result = {
+                "text": "",
+                "language": language,
+                "language_probability": 1.0 if language is not None else 0.0,
+                "segments": [],
+                "name_swaps": 0,
+            }
+            words = []
         again = silence.missed(talk, words, len(audio), SAMPLE_RATE)
         if again:  # speech Cohere returned no words for, decoded again on its own
             extra, pieces = silence.cut(audio, again, SAMPLE_RATE)
