@@ -12,6 +12,7 @@ from silero_vad import get_speech_timestamps, load_silero_vad
 THRESHOLD = 0.35  # Silero speech probability: 0.5 drops quiet speech, 0.25 lets more noise through
 MIN_QUIET = 1.0
 KEEP = 0.4
+MAX_UNFILTERED = 35.0  # one Cohere chunk: pass short clips intact when Silero hears no speech
 MIN_MISSED = 0.5  # whole speech span this long with no words is decoded again
 MIN_PARTIAL_GAP = 1.0  # uncovered speech stretch this long inside a partially transcribed span
 WORD_CLEARANCE = 0.6  # margin around transcribed words so normal intra-sentence pauses aren't re-decoded
@@ -32,14 +33,23 @@ def speech(audio: np.ndarray, sr: int) -> list[tuple[int, int]]:
 
 
 def keep_spans(talk: list[tuple[int, int]], n: int, sr: int) -> list[tuple[int, int]]:
-    """Sample ranges to keep: all but the stretches without speech of MIN_QUIET s or more, minus KEEP s at each edge."""
+    """Sample ranges to keep: all but the stretches without speech of MIN_QUIET s or more, keeping KEEP s around speech.
+
+    When Silero finds no speech on a short recording (up to one 35 s chunk), keep the whole recording so Cohere
+    still gets a chance to hear quiet or muffled speech; on longer all-silent recordings, return empty instead of
+    splicing 0.4 s edges from start and end.
+    """
+    if n <= 0:
+        return []
+    if not talk:
+        return [(0, n)] if n <= MAX_UNFILTERED * sr else []
     edges = [0] + [x for s, e in talk for x in (s, e)] + [n]
     keep, start, pad = [], 0, int(KEEP * sr)
     for q0, q1 in zip(edges[::2], edges[1::2]):  # stretches without speech: before, between and after
         if q1 - q0 >= MIN_QUIET * sr:
-            if q0 + pad > start:
-                keep.append((start, q0 + pad))
-            start = q1 - pad
+            if q0 > 0 and min(n, q0 + pad) > start:
+                keep.append((start, min(n, q0 + pad)))
+            start = n if q1 >= n else max(0, q1 - pad)
     if start < n:
         keep.append((start, n))
     return keep
@@ -114,7 +124,10 @@ def cut(audio: np.ndarray, spans: list[tuple[int, int]], sr: int) -> tuple[np.nd
 
 def restore(words: list[dict], pieces: list[tuple[float, float]]) -> None:
     """Moves each word onto the recording's clock by the piece holding its midpoint."""
+    if not pieces:
+        return
+    fallback = pieces[0][1] - pieces[0][0]
     for w in words:
         mid = (w["start"] + w["end"]) / 2
-        shift = next(orig - kept for kept, orig in reversed(pieces) if kept <= mid)
+        shift = next((orig - kept for kept, orig in reversed(pieces) if kept <= mid), fallback)
         w["start"], w["end"] = round(w["start"] + shift, 2), round(w["end"] + shift, 2)
