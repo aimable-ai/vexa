@@ -232,12 +232,9 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
   const speakerStreamConfig = speakerStreamConfigFromEnv(env);
   const remoteAudioActivity = createRemoteAudioActivityTap();
   const aloneSilenceWindowMs = resolveAloneSilenceWindowMs(inv.automaticLeave?.everyoneLeftTimeout, env);
-  const aloneness = createSilenceAlonenessSource({
-    activity: remoteAudioActivity,
-    windowMs: aloneSilenceWindowMs,
-    startupMs: inv.automaticLeave?.noOneJoinedTimeout ?? DEFAULT_NO_ONE_JOINED_MS,
-  });
-  console.log(`[bot] aloneness: silence adapter enabled (window_ms=${aloneSilenceWindowMs}, startup_ms=${inv.automaticLeave?.noOneJoinedTimeout ?? DEFAULT_NO_ONE_JOINED_MS})`);
+  const aloneStartupMs = inv.automaticLeave?.noOneJoinedTimeout ?? DEFAULT_NO_ONE_JOINED_MS;
+  const aloneness = createSilenceAlonenessSource({ activity: remoteAudioActivity, windowMs: aloneSilenceWindowMs, startupMs: aloneStartupMs });
+  console.log(`[bot] aloneness: silence adapter enabled (window_ms=${aloneSilenceWindowMs}, startup_ms=${aloneStartupMs})`);
   if (speakerStreamConfig) console.log(`[bot] speaker-stream tuning enabled: ${JSON.stringify(speakerStreamConfig)}`);
 
   try {

@@ -289,7 +289,7 @@ async function main(): Promise<void> {
   // ── silence verdict while active → one schema-valid completed(left_alone) ──
   {
     const lc = recordingSink();
-    let fireAlone: () => void = () => {};
+    let fireAlone: (reason: 'left_alone' | 'startup_alone') => void = () => {};
     let stopped = 0;
     let fireRemoval: () => void = () => {};
     const join = mockJoin('admitted', (fire) => { fireRemoval = fire; });
@@ -298,7 +298,7 @@ async function main(): Promise<void> {
       lifecycle: lc, join, pipeline: noopPipeline(), acts: noopActs(), aloneness,
     });
     const runP = o.run();
-    setTimeout(() => { fireAlone(); fireAlone(); fireRemoval(); }, 5);
+    setTimeout(() => { fireAlone('left_alone'); fireAlone('left_alone'); fireRemoval(); }, 5);
     const res = await runP;
     const terminals = lc.events.filter((event) => event.status === 'completed' || event.status === 'failed');
     check('aloneness: completed(left_alone)',
@@ -306,6 +306,22 @@ async function main(): Promise<void> {
     check('aloneness: every lifecycle event conforms', allConform(lc.events), ajv.errorsText(validateLifecycle.errors));
     check('aloneness: double verdict and removal race emit one terminal', terminals.length === 1, JSON.stringify(terminals));
     check('aloneness: teardown stops the source', stopped === 1, `stops=${stopped}`);
+  }
+
+  // ── no one ever joined → completed(startup_alone) ──
+  {
+    const lc = recordingSink();
+    let fireAlone: (reason: 'left_alone' | 'startup_alone') => void = () => {};
+    const aloneness = controlledAloneness((fire) => { fireAlone = fire; });
+    const o = createOrchestrator(inv(), {
+      lifecycle: lc, join: mockJoin('admitted'), pipeline: noopPipeline(), acts: noopActs(), aloneness,
+    });
+    const runP = o.run();
+    setTimeout(() => fireAlone('startup_alone'), 5);
+    const res = await runP;
+    check('aloneness: completed(startup_alone)',
+      res.status === 'completed' && res.completionReason === 'startup_alone' && last(lc.events).completion_reason === 'startup_alone');
+    check('aloneness: startup_alone event conforms', allConform(lc.events), ajv.errorsText(validateLifecycle.errors));
   }
 
   // ── a fake transcript.v1 segment routes through the pipeline → TranscriptSink ──

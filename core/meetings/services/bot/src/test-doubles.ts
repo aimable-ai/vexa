@@ -19,7 +19,7 @@ export const noopAloneness = (): AlonenessSource => ({
 
 /** Aloneness source the test can fire (and optionally observe stop). */
 export const controlledAloneness = (
-  ref: (fire: () => void) => void,
+  ref: (fire: (reason: 'left_alone' | 'startup_alone') => void) => void,
   onStop?: () => void,
 ): AlonenessSource => ({
   onAlone(callback) {
