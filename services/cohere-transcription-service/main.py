@@ -94,7 +94,7 @@ def gpu_turn(live: bool, skip=None):
         else:
             waiting.wait_for(lambda: live_waiting == 0, timeout=RECORDING_MAX_WAIT)
         waiting.wait_for(lambda: not gpu_busy or (skip is not None and skip()))
-        skipped = gpu_busy or (skip is not None and skip())
+        skipped = skip is not None and skip()  # else the GPU is free
         if skipped:
             if live:
                 live_waiting -= 1
