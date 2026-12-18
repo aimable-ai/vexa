@@ -65,9 +65,9 @@ DICTATE_MODEL = "cohere-dictate"  # dictation's final pass: a person waits for i
 # No CUDA graphs: they gain nothing here and must be recorded in one thread, while each request runs in its own.
 LIVE_GEN = dict(cache_implementation="static", compile_config=CompileConfig(dynamic=True, mode="default")) if DEVICE == "cuda" else {}
 LIVE_GROUP = int(os.getenv("LIVE_GROUP", "4"))  # live windows decoded together in one GPU turn
-gpu = threading.Lock()
 recordings = threading.Lock()  # one post-meeting recording at a time (live windows still go first)
-waiting = threading.Condition()
+waiting = threading.Condition()  # guards the GPU flag, the live queue and the results; notified on every change
+gpu_busy = False
 live_waiting = 0
 live_queue: list[dict] = []  # live windows not yet decoded, oldest first
 # Speculative live decode: the bot resends a speaker's window from the same start every ~2 s, so its first second is
@@ -82,17 +82,29 @@ acct = threading.local()  # per request (one thread each): seconds holding the G
 
 
 @contextmanager
-def gpu_turn(live: bool):
+def gpu_turn(live: bool, skip=None):
     """One user of the GPU at a time. Live windows go first: a recording waits before each GPU step while any live
-    window is waiting, but at most RECORDING_MAX_WAIT, so a recording still finishes under constant live load."""
-    global live_waiting
+    window is waiting, but at most RECORDING_MAX_WAIT, so a recording still finishes under constant live load.
+    Yields whether this caller got the turn: not if `skip()` (checked under `waiting`) became true while it waited."""
+    global live_waiting, gpu_busy
     t = time.time()
     with waiting:
         if live:
             live_waiting += 1
         else:
             waiting.wait_for(lambda: live_waiting == 0, timeout=RECORDING_MAX_WAIT)
-    gpu.acquire()
+        waiting.wait_for(lambda: not gpu_busy or (skip is not None and skip()))
+        skipped = skip is not None and skip()  # else the GPU is free
+        if skipped:
+            if live:
+                live_waiting -= 1
+                waiting.notify_all()
+        else:
+            gpu_busy = True
+    if skipped:
+        acct.wait = getattr(acct, "wait", 0.0) + time.time() - t
+        yield False
+        return
     now = time.time()
     while holds and holds[0][1] < now - 10:
         holds.popleft()
@@ -105,10 +117,12 @@ def gpu_turn(live: bool):
             live_waiting -= 1
             waiting.notify_all()
     try:
-        yield
+        yield True
     finally:
         holds.append((held, time.time()))
-        gpu.release()
+        with waiting:
+            gpu_busy = False
+            waiting.notify_all()
         acct.gpu = getattr(acct, "gpu", 0.0) + time.time() - held
 app = FastAPI(title="Cohere transcription service", docs_url=None, redoc_url=None)
 
@@ -188,32 +202,52 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
         with waiting:
             job["draft"] = drafts.get(key, "")
             live_queue.append(job)
-        with gpu_turn(True):
-            if "result" not in job:  # not decoded yet in an earlier window's turn: take the oldest waiting along
+        # a window another window's group takes along needs no turn of its own: it waits for that group's result
+        with gpu_turn(True, skip=lambda: job.get("taken", False)) as turn:
+            if turn:
                 with waiting:
-                    # the waiting windows nearest in length: a group pads to its longest window
-                    # windows with a draft together (one without empties the group's draft), then nearest in length
+                    # windows with a draft together (one without empties the group's draft), then nearest in length:
+                    # a group pads to its longest window
                     others = sorted((j for j in live_queue if j is not job),
                                     key=lambda j: (bool(j["draft"]) != bool(job["draft"]), abs(len(j["audio"]) - len(audio))))
                     group = [job] + others[:LIVE_GROUP - 1]
                     live_queue[:] = [j for j in live_queue if all(j is not g for g in group)]  # by identity: jobs hold arrays
+                    for j in group:
+                        j["taken"] = True
+                    waiting.notify_all()
                 try:
-                    results = _transcribe_live(group)
-                except Exception:  # one bad window must not fail the others: they get their own turn
-                    if len(group) == 1:
-                        raise
-                    logger.warning("live group of %d failed, each window decoded on its own", len(group), exc_info=True)
+                    try:
+                        results = _transcribe_live(group)
+                    except Exception:  # one bad window must not fail the others: each is decoded on its own
+                        if len(group) == 1:
+                            raise
+                        logger.warning("live group of %d failed, each window decoded on its own", len(group), exc_info=True)
+                        results = []
+                        for j in group:
+                            try:
+                                results += _transcribe_live([j])
+                            except Exception as exc:
+                                results.append(exc)
                     with waiting:
-                        live_queue[:0] = group[1:]
-                    group, results = [job], None
-                results = results or _transcribe_live(group)
-                with waiting:
-                    for j, r in zip(group, results):
-                        j["result"] = r
-                        if j["key"] is not None:
-                            drafts[j["key"]] = r["text"]; drafts.move_to_end(j["key"])
-                    while len(drafts) > 1000:
-                        drafts.popitem(last=False)
+                        for j, r in zip(group, results):
+                            if isinstance(r, Exception):
+                                j["error"] = r
+                                continue
+                            j["result"] = r
+                            if j["key"] is not None:
+                                drafts[j["key"]] = r["text"]; drafts.move_to_end(j["key"])
+                        while len(drafts) > 1000:
+                            drafts.popitem(last=False)
+                finally:  # the others wait on this group: never leave one without an answer
+                    with waiting:
+                        for j in group[1:]:
+                            if "result" not in j and "error" not in j:
+                                j["error"] = RuntimeError("its live group failed")
+                        waiting.notify_all()
+        with waiting:
+            waiting.wait_for(lambda: "result" in job or "error" in job)
+        if "error" in job:
+            raise job["error"]
         return job["result"]
     if dictate:  # ahead of recordings, but per GPU step so live windows still get in between
         return _transcribe([audio], [hotwords], [language], False, lambda: gpu_turn(True))[0]
@@ -363,7 +397,7 @@ warm_up: dict = {}  # generate options while compiling at start
 
 
 def _compile_live() -> None:
-    """Compile the live decode before serving (~1-2 min), not on a meeting's first windows. Silence would end at once,
+    """Compile the live decode before serving (~20 s with the inductor cache, ~80 s without), not on a meeting's first windows. Silence would end at once,
     so each warm-up decode is held to 16 tokens; three batch shapes make the compiled step dynamic."""
     if not LIVE_GEN:
         return
