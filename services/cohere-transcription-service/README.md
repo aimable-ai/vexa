@@ -14,11 +14,11 @@ Word times come from Cohere's alignment heads on the final text.
 
 **Dictation:** the Workbench's final pass after Stop sends `model=cohere-dictate`: the full decode with names, without the recordings queue, taking the GPU like a live window for each step because a person is waiting for it. Its drafts are `cohere-live` windows.
 
-**Live captions:** the meeting bot sends short windows with `model=cohere-live` and the meeting's hint words as `hotwords`. Live windows use a faster decode (`LIVE_BEAMS`, default 1) and sound-alike proposals only, and go before post-meeting recordings: a recording waits between its batches of chunks while a live window is waiting, at most `RECORDING_MAX_WAIT` per batch.
+**Live captions:** the meeting bot sends short windows with `model=cohere-live` and the meeting's hint words as `hotwords`. Live windows use a faster decode (`LIVE_BEAMS`, default 1) and sound-alike proposals only, and go before post-meeting recordings: before each GPU step (a batch of chunks has several: decode, name boost, name check, word times) a recording waits while a live window is waiting, at most `RECORDING_MAX_WAIT`.
 
 How live windows share the GPU:
-- **Grouping:** windows that wait for the GPU are decoded together, up to `LIVE_GROUP`, nearest in length.
-- **Compiled decode (CUDA):** live windows decode on a static cache with a compiled decoder step, compiled at start (20-45 s, cached in `./models/inductor`; the image needs gcc/g++). If compiling fails, live decodes uncompiled.
+- **Grouping:** windows that wait for the GPU are decoded together, up to `LIVE_GROUP`, nearest in length. A window taken along returns as soon as its group is done, without a GPU turn of its own; if a group fails, each of its windows is decoded on its own in the same turn.
+- **Compiled decode (CUDA):** live windows decode on a static cache with a compiled decoder step, compiled at start (~20 s with the cache in `./models/inductor`, ~80 s without; the image needs gcc/g++). If compiling fails, live decodes uncompiled.
 - **Speculative decode:** the bot resends a speaker's window from the same start every ~2 s, so the previous window's text is a draft; the part greedy decoding would write anyway is checked in one pass instead of word by word. A wrong draft only loses the gain.
 - **GPU share:** after holding the GPU more than `GPU_SHARE_MAX` of the last 10 s, the service rests before its next turn, so the PII service keeps the rest.
 - Live word times come from the CTC head alone (80 ms); recordings also refine them with the boundary head.
@@ -49,5 +49,5 @@ curl -m 5 http://<host>:8084/health   # from a host outside the allow-list: must
 | `CHUNKS_PER_BATCH` | 4 | Chunks decoded together; lower it if the GPU runs out of memory |
 | `LIVE_GROUP` | 4 | Live windows decoded together; 8 gained nothing over 4 |
 | `GPU_SHARE_MAX` | 0.8 | Share of the GPU this service may hold over 10 s, so PII keeps the rest under load |
-| `RECORDING_MAX_WAIT` | 2 | Seconds a recording's batch gives way to live windows; without a limit a recording never finishes under constant live load |
+| `RECORDING_MAX_WAIT` | 2 | Seconds a recording's GPU step gives way to live windows; without a limit a recording never finishes under constant live load |
 | `MODEL_REVISION` | `48365bd` | Pinned model revision |
