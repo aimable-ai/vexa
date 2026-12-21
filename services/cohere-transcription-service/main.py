@@ -109,25 +109,32 @@ def gpu_turn(live: bool, skip=None):
         acct.wait = getattr(acct, "wait", 0.0) + time.time() - t
         yield False
         return
-    now = time.time()
-    while holds and holds[0][1] < now - 10:
-        holds.popleft()
-    busy = sum(e - max(s, now - 10) for s, e in holds)
-    if busy > GPU_SHARE_MAX * 10:  # rest so these 10 s plus the rest stay at the cap
-        time.sleep(busy / GPU_SHARE_MAX - 10)
-    held = time.time(); acct.wait = getattr(acct, "wait", 0.0) + held - t
-    if live:
-        with waiting:
-            live_waiting -= 1
-            waiting.notify_all()
+    held = None
+    live_counted = live
     try:
+        now = time.time()
+        while holds and holds[0][1] < now - 10:
+            holds.popleft()
+        busy = sum(e - max(s, now - 10) for s, e in holds)
+        if 0 < GPU_SHARE_MAX < 1 and busy > GPU_SHARE_MAX * 10:  # rest so these 10 s plus the rest stay at the cap
+            time.sleep(busy / GPU_SHARE_MAX - 10)
+        held = time.time(); acct.wait = getattr(acct, "wait", 0.0) + held - t
+        if live_counted:
+            with waiting:
+                live_waiting -= 1
+                live_counted = False
+                waiting.notify_all()
         yield True
     finally:
-        holds.append((held, time.time()))
+        if held is not None:
+            end = time.time()
+            holds.append((held, end))
+            acct.gpu = getattr(acct, "gpu", 0.0) + end - held
         with waiting:
+            if live_counted:
+                live_waiting -= 1
             gpu_busy = False
             waiting.notify_all()
-        acct.gpu = getattr(acct, "gpu", 0.0) + time.time() - held
 app = FastAPI(title="Cohere transcription service", docs_url=None, redoc_url=None)
 
 
