@@ -150,18 +150,19 @@ def decode_audio(data: bytes) -> np.ndarray:
 
 @torch.inference_mode()
 def _detect_languages(enc, candidates: list) -> list[tuple[str, float]]:
-    """Native 1-step decoder language ID reusing `enc`: (iso_code, probability) per chunk, among a chunk's
-    candidate languages when it has them (a tuple)."""
+    """Native 1-step decoder language ID reusing `enc`: (iso_code, probability) per chunk, picked among a chunk's
+    candidate languages when it has them (a tuple). The probability stays the one over all languages: callers lock
+    a language on it, and over two candidates it would never fall below 0.5."""
     n = enc.last_hidden_state.shape[0]
     ids = _LID_PREFIX.unsqueeze(0).expand(n, -1)
     logits = model(encoder_outputs=enc, decoder_input_ids=ids).logits[:, -1, :].float()
     probs = torch.softmax(logits, -1)[:, _LID_IDS]
+    pick = probs.clone()
     for k, c in enumerate(candidates):
         if isinstance(c, tuple):
-            keep = torch.tensor([lang in c for lang in _LID_LANGS], device=probs.device)
-            probs[k] = torch.where(keep, probs[k], 0.0)
-            probs[k] /= probs[k].sum()
-    best_p, best_i = probs.max(-1)
+            pick[k] = torch.where(torch.tensor([lang in c for lang in _LID_LANGS], device=probs.device), pick[k], -1.0)
+    best_i = pick.argmax(-1)
+    best_p = probs.gather(1, best_i[:, None])[:, 0]
     return [(_LID_LANGS[i.item()], float(p.item())) for i, p in zip(best_i, best_p)]
 
 
@@ -279,7 +280,7 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | tuple | None, l
         if again:  # speech Cohere returned no words for, decoded again on its own
             extra, pieces = silence.cut(audio, again, SAMPLE_RATE)
             # Reuse Pass 1's detected language so short (<4 s) missed stretches never hallucinate another language.
-            pass2_lang = language or (result["language"] if (result.get("language_probability") or 0.0) >= 0.5 else None)
+            pass2_lang = language if isinstance(language, str) else (result["language"] if (result.get("language_probability") or 0.0) >= 0.5 else language)
             more = _transcribe([extra], [hotwords], [pass2_lang], False, lambda: gpu_turn(False))[0]
             extra_words = silence.new_words_only(_on_recording_clock(more, pieces), words)
             words = sorted(words + extra_words, key=lambda w: w["start"])
