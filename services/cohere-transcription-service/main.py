@@ -1,5 +1,6 @@
 """Batch transcription on Cohere Transcribe 2 (AIM-3036), with the Whisper worker's API:
 POST /v1/audio/transcriptions (multipart `file`, optional `hotwords` and `language`) -> verbose_json with word times.
+`language` may list several ("nl,en"): Cohere then picks the likeliest of those and writes in it.
 
 Cohere takes no hint words, so names are fixed per 35 s chunk (names.py): the plain beam-4 text is kept, a boosted
 decode (boost.py) and Dutch sound-alike matching propose hint names, and Cohere's own score on the chunk's audio
@@ -148,12 +149,18 @@ def decode_audio(data: bytes) -> np.ndarray:
 
 
 @torch.inference_mode()
-def _detect_languages(enc) -> list[tuple[str, float]]:
-    """Native 1-step decoder language ID reusing `enc`: (iso_code, probability) per chunk."""
+def _detect_languages(enc, candidates: list) -> list[tuple[str, float]]:
+    """Native 1-step decoder language ID reusing `enc`: (iso_code, probability) per chunk, among a chunk's
+    candidate languages when it has them (a tuple)."""
     n = enc.last_hidden_state.shape[0]
     ids = _LID_PREFIX.unsqueeze(0).expand(n, -1)
     logits = model(encoder_outputs=enc, decoder_input_ids=ids).logits[:, -1, :].float()
     probs = torch.softmax(logits, -1)[:, _LID_IDS]
+    for k, c in enumerate(candidates):
+        if isinstance(c, tuple):
+            keep = torch.tensor([lang in c for lang in _LID_LANGS], device=probs.device)
+            probs[k] = torch.where(keep, probs[k], 0.0)
+            probs[k] /= probs[k].sum()
     best_p, best_i = probs.max(-1)
     return [(_LID_LANGS[i.item()], float(p.item())) for i, p in zip(best_i, best_p)]
 
@@ -190,7 +197,7 @@ def looped(text: str) -> bool:
     return len(raw) > 40 and len(raw) / len(zlib.compress(raw)) > 2.4
 
 
-def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: bool = False, dictate: bool = False) -> dict:
+def transcribe(audio: np.ndarray, hotwords: str, language: str | tuple | None, live: bool = False, dictate: bool = False) -> dict:
     """Batch: beam search, names proposed by the boosted decode and sound-alike matching. Live (short windows the bot
     resubmits every ~2 s): faster decode, sound-alike proposals only. A swap on a word cut off at the window's end
     does not reach the live transcript: the bot only confirms words two consecutive windows agree on.
@@ -262,8 +269,8 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | None, live: boo
         else:
             result = {
                 "text": "",
-                "language": language,
-                "language_probability": 1.0 if language is not None else 0.0,
+                "language": language if isinstance(language, str) else None,
+                "language_probability": 1.0 if isinstance(language, str) else 0.0,
                 "segments": [],
                 "name_swaps": 0,
             }
@@ -316,12 +323,14 @@ def _draft_prefix(e, prompt: torch.Tensor, texts: list[str]) -> torch.Tensor | N
 
 
 @torch.inference_mode()
-def _transcribe(audios: list[np.ndarray], hotwords: list[str], languages: list[str | None], live: bool, step,
+def _transcribe(audios: list[np.ndarray], hotwords: list[str], languages: list[str | tuple | None], live: bool, step,
                 draft: list[str] | None = None) -> list[dict]:
-    """One result per audio. A recording comes alone, in batches of its chunks; live windows come grouped, all in one batch."""
+    """One result per audio. A recording comes alone, in batches of its chunks; live windows come grouped, all in one batch.
+    A language is one code, None (Cohere writes whatever it hears) or a tuple of codes (it picks one of those)."""
     beams = LIVE_BEAMS if live else BEAMS
     phrases, _ = names.hint_terms(hotwords[0])  # the boosted decode is for recordings, which come alone
-    inp = proc.apply_transcription_request(audios, language=languages)
+    fixed = [lang if isinstance(lang, str) else None for lang in languages]
+    inp = proc.apply_transcription_request(audios, language=fixed)
     index = inp["audio_chunk_index"]  # (audio, chunk) of each row
     per_batch = max(CHUNKS_PER_BATCH, LIVE_GROUP) if live else CHUNKS_PER_BATCH
     hop = proc.feature_extractor.hop_length / proc.feature_extractor.sampling_rate
@@ -332,7 +341,12 @@ def _transcribe(audios: list[np.ndarray], hotwords: list[str], languages: list[s
             sub = {k: (v[b:b + per_batch].to(DEVICE, dtype=model.dtype) if torch.is_floating_point(v) else v[b:b + per_batch].to(DEVICE))
                    for k, v in inp.items() if k != "audio_chunk_index"}
             enc = model.model.encoder(sub["input_features"], attention_mask=sub["attention_mask"], output_hidden_states=True)
-            lid = _detect_languages(enc) if None in languages else []
+            lid = _detect_languages(enc, [languages[a] for a in owner]) if None in fixed else []
+            # Picking among candidates: decode in the picked one. Left free, a 2 s Dutch "Hey, hoe" came out Arabic.
+            row_lang = [fixed[a] or (lid[k][0] if isinstance(languages[a], tuple) else None) for k, a in enumerate(owner)]
+            for k, a in enumerate(owner):
+                if isinstance(languages[a], tuple):
+                    sub["decoder_input_ids"][k, -1] = _LID_IDS[_LID_LANGS.index(row_lang[k])]
 
             def decode(rows, drafts_=None, **kw):  # on the encoder output above, not a second encoder pass
                 e = type(enc)(last_hidden_state=enc.last_hidden_state[rows], attention_mask=enc.attention_mask[rows])
@@ -372,19 +386,19 @@ def _transcribe(audios: list[np.ndarray], hotwords: list[str], languages: list[s
             # live: the CTC head's 80 ms times are enough for the bot's segment ends; recordings refine with the boundary head
             al = (model.get_word_timestamp_logits(enc) if live else
                   model.get_alignment_logits(enc, sub["input_features"], sub["attention_mask"]))
-            ts = proc.align_word_timestamps(final, al, sub["attention_mask"], language=[languages[a] for a in owner])
+            ts = proc.align_word_timestamps(final, al, sub["attention_mask"], language=row_lang)
         for k, a in enumerate(owner):
             o = out[a]
             o["words"] += [{"word": " " + w["text"], "start": round(o["offset"] + w["timestamp"][0], 2),
                             "end": round(o["offset"] + w["timestamp"][1], 2)} for w in ts[k]["chunks"]]
             o["offset"] += float(sub["attention_mask"][k].sum()) * hop
             o["texts"].append(final[k])
-            if lid and languages[a] is None and (wcount := len(final[k].split())):
+            if lid and fixed[a] is None and (wcount := len(final[k].split())):
                 lg, pr = lid[k]
                 o["votes"][lg] = o["votes"].get(lg, 0.0) + wcount
                 o["probs"][lg] = o["probs"].get(lg, 0.0) + wcount * pr
     results = []
-    for audio, language, o in zip(audios, languages, out):
+    for audio, language, o in zip(audios, fixed, out):
         if language is not None:
             det_lang, det_prob = language, 1.0
         elif o["votes"]:
@@ -454,8 +468,9 @@ async def transcriptions(file: UploadFile = File(...), hotwords: str | None = Fo
     def run():
         acct.gpu = acct.wait = 0.0
         # a language Cohere doesn't know is detected instead: it would fail the whole live group
-        lang = language or DEFAULT_LANGUAGE
-        return transcribe(audio, hotwords or "", lang if lang in _LID_LANGS else None, model_name == LIVE_MODEL,
+        known = tuple(dict.fromkeys(l for l in (language or DEFAULT_LANGUAGE or "").replace(" ", "").split(",") if l in _LID_LANGS))
+        lang = known[0] if len(known) == 1 else known or None
+        return transcribe(audio, hotwords or "", lang, model_name == LIVE_MODEL,
                           model_name == DICTATE_MODEL), acct.gpu, acct.wait
 
     result, held, waited = await asyncio.to_thread(run)
