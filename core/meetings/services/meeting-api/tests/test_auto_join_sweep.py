@@ -506,3 +506,27 @@ async def test_no_spawn_options_keeps_defaults():
     await _tick(repo, runtime)
     inv = json.loads(runtime.specs[-1]["env"]["VEXA_BOT_CONFIG"])
     assert "initialPrompt" not in inv and "language" not in inv
+
+
+async def test_early_join_extends_no_one_joined_timeout_past_scheduled_start():
+    """An early-dispatched bot (e.g. join_offset_s=-900) gets the full 10 min startup-alone
+    window AFTER scheduled_at instead of leaving before the meeting starts."""
+    import json
+    from meeting_api.bot_spawn.service import lobby_budget_ms
+
+    repo, runtime = InMemoryMeetingRepo(), FakeRuntimeClient()
+    _seed(repo, at=NOW + timedelta(seconds=900), data_extra={"join_offset_s": -900})
+    counters = await _tick(repo, runtime)
+    assert counters["spawned"] == 1
+    inv = json.loads(runtime.specs[-1]["env"]["VEXA_BOT_CONFIG"])
+    assert inv["automaticLeave"] == {
+        "waitingRoomTimeout": lobby_budget_ms(),
+        "noOneJoinedTimeout": 600_000 + 900_000,
+    }
+
+    # On-time or late dispatch keeps the default automaticLeave without an early extension.
+    repo2, runtime2 = InMemoryMeetingRepo(), FakeRuntimeClient()
+    _seed(repo2, at=NOW)
+    await _tick(repo2, runtime2)
+    inv2 = json.loads(runtime2.specs[-1]["env"]["VEXA_BOT_CONFIG"])
+    assert inv2["automaticLeave"] == {"waitingRoomTimeout": lobby_budget_ms()}

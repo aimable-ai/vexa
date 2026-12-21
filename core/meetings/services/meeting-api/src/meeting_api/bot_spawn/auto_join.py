@@ -54,7 +54,7 @@ from ..service_authority import (
 )
 from .env_flags import resolve_spawn_flag
 from .ports import MaxBotsExceeded, MeetingStopped, QuotaExceeded, SpawnFailed
-from .service import DuplicateMeeting, request_bot
+from .service import DuplicateMeeting, lobby_budget_ms, request_bot
 
 # Sweep cadence/window env vocabulary (config.v1: all optional, sane defaults).
 # 120s (#1208): the bot must be STANDING IN THE LOBBY when the meeting starts, not setting out then
@@ -64,6 +64,7 @@ from .service import DuplicateMeeting, request_bot
 DEFAULT_LEAD_S = 120         # AUTO_JOIN_LEAD_S — join this many seconds BEFORE scheduled_at
 DEFAULT_GRACE_S = 600        # AUTO_JOIN_GRACE_S — never join more than this AFTER scheduled_at
 DEFAULT_RETRY_BACKOFF_S = 300  # AUTO_JOIN_RETRY_BACKOFF_S — error-stamped rows wait this long
+DEFAULT_NO_ONE_JOINED_MS = 600_000  # bot's default startup-alone window (10 min)
 
 
 def _parse_iso(value: Any) -> Optional[datetime]:
@@ -363,6 +364,15 @@ async def auto_join_tick(
 
         data = row.get("data") if isinstance(row.get("data"), dict) else {}
         spawn = data.get("spawn") if isinstance(data.get("spawn"), dict) else {}
+        # When dispatched before scheduled_at, shift noOneJoinedTimeout so the full startup-alone
+        # window runs after the scheduled start rather than expiring before anyone arrives.
+        scheduled_at = _parse_iso(data.get("scheduled_at"))
+        early_ms = int((scheduled_at - now).total_seconds() * 1000) if scheduled_at and scheduled_at > now else 0
+        automatic_leave = (
+            {"waitingRoomTimeout": lobby_budget_ms(), "noOneJoinedTimeout": DEFAULT_NO_ONE_JOINED_MS + early_ms}
+            if early_ms > 0
+            else None
+        )
         # Record the ATTEMPT before making it. Written first so it survives everything the attempt
         # can do next — including the two outcomes that leave no trace on this row: a spawn that
         # succeeds and a bot that then fails to join (the row goes terminal, and calendar sync
@@ -377,6 +387,7 @@ async def auto_join_tick(
                 platform=row["platform"],
                 native_meeting_id=row["native_meeting_id"],
                 meeting_url=data.get("constructed_meeting_url"),
+                automatic_leave=automatic_leave,
                 # per-meeting spawn pins (data.spawn) override the calendar/env defaults
                 **{
                     "bot_name": _calendar_bot_name(data) or ctx.get("bot_name"),
