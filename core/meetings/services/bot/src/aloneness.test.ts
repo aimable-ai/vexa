@@ -151,7 +151,7 @@ function fixture(windowMs = 1_000, startupMs?: number) {
 // No remote track at all since admission leaves as startup_alone; one track disarms it for good.
 {
   const empty = fixture(1_000, 5_000);
-  const reasons: (string | undefined)[] = [];
+  const reasons: string[] = [];
   empty.source.onAlone((reason) => reasons.push(reason));
   empty.clock.advance(4_999); empty.scheduler.tick();
   check('no track before startupMs stays', reasons.length === 0);
@@ -159,7 +159,7 @@ function fixture(windowMs = 1_000, startupMs?: number) {
   check('no track at startupMs leaves as startup_alone', reasons.join() === 'startup_alone');
 
   const joined = fixture(1_000, 5_000);
-  const later: (string | undefined)[] = [];
+  const later: string[] = [];
   joined.source.onAlone((reason) => later.push(reason));
   joined.activity.ready();
   joined.scheduler.tick();
