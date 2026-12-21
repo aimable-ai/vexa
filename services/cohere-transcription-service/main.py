@@ -59,6 +59,9 @@ _LID_IDS = torch.tensor(
     [proc.apply_transcription_request(np.zeros(SAMPLE_RATE, dtype=np.float32), language=l)["decoder_input_ids"][0, -1].item() for l in _LID_LANGS],
     dtype=torch.long, device=DEVICE,
 )
+# A dictation's final pass leaves its candidate languages only for a clip this long and this sure of another one.
+ESCAPE_SAMPLES = SAMPLE_RATE * 5
+ESCAPE_PROBABILITY = 0.95
 LIVE_MODEL = "cohere-live"  # the bot's `model` for live windows
 DICTATE_MODEL = "cohere-dictate"  # dictation's final pass: a person waits for it, so a full decode ahead of recordings
 # Live windows decode on a static cache with a compiled decoder step (CUDA only; MPS can't compile this model):
@@ -149,10 +152,10 @@ def decode_audio(data: bytes) -> np.ndarray:
 
 
 @torch.inference_mode()
-def _detect_languages(enc, candidates: list) -> list[tuple[str, float]]:
-    """Native 1-step decoder language ID reusing `enc`: (iso_code, probability) per chunk, picked among a chunk's
-    candidate languages when it has them (a tuple). The probability stays the one over all languages: callers lock
-    a language on it, and over two candidates it would never fall below 0.5."""
+def _detect_languages(enc, candidates: list) -> list[tuple[str, float, str, float]]:
+    """Native 1-step decoder language ID reusing `enc`, per chunk: (iso_code, probability) picked among the chunk's
+    candidate languages when it has them (a tuple), then the same for all languages. The probability stays the one
+    over all languages: callers lock a language on it, and over two candidates it would never fall below 0.5."""
     n = enc.last_hidden_state.shape[0]
     ids = _LID_PREFIX.unsqueeze(0).expand(n, -1)
     logits = model(encoder_outputs=enc, decoder_input_ids=ids).logits[:, -1, :].float()
@@ -163,7 +166,9 @@ def _detect_languages(enc, candidates: list) -> list[tuple[str, float]]:
             pick[k] = torch.where(torch.tensor([lang in c for lang in _LID_LANGS], device=probs.device), pick[k], -1.0)
     best_i = pick.argmax(-1)
     best_p = probs.gather(1, best_i[:, None])[:, 0]
-    return [(_LID_LANGS[i.item()], float(p.item())) for i, p in zip(best_i, best_p)]
+    free_p, free_i = probs.max(-1)
+    return [(_LID_LANGS[i.item()], float(p.item()), _LID_LANGS[fi.item()], float(fp.item()))
+            for i, p, fi, fp in zip(best_i, best_p, free_i, free_p)]
 
 
 def _texts(seqs) -> list[str]:
@@ -258,7 +263,15 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | tuple | None, l
             raise job["error"]
         return job["result"]
     if dictate:  # ahead of recordings, but per GPU step so live windows still get in between
-        return _transcribe([audio], [hotwords], [language], False, lambda: gpu_turn(True))[0]
+        result = _transcribe([audio], [hotwords], [language], False, lambda: gpu_turn(True))[0]
+        heard, p = result["_heard"]
+        # The whole clip may leave the candidates when it is long and plainly another language: an Arabic speaker
+        # gets Arabic, and the client adds it to the candidates of its next drafts. Short audio never does (2.5 s of
+        # Dutch read as Arabic at 0.97).
+        if isinstance(language, tuple) and heard not in language and p >= ESCAPE_PROBABILITY and len(audio) >= ESCAPE_SAMPLES:
+            logger.info("dictation heard %s (%.2f) outside %s, decoded again in it", heard, p, ",".join(language))
+            result = _transcribe([audio], [hotwords], [heard], False, lambda: gpu_turn(True))[0]
+        return result
     t = time.time()
     with recordings:
         acct.wait = getattr(acct, "wait", 0.0) + time.time() - t  # waiting for the recording before this one
@@ -335,7 +348,7 @@ def _transcribe(audios: list[np.ndarray], hotwords: list[str], languages: list[s
     index = inp["audio_chunk_index"]  # (audio, chunk) of each row
     per_batch = max(CHUNKS_PER_BATCH, LIVE_GROUP) if live else CHUNKS_PER_BATCH
     hop = proc.feature_extractor.hop_length / proc.feature_extractor.sampling_rate
-    out = [{"texts": [], "words": [], "swaps": 0, "offset": 0.0, "votes": {}, "probs": {}} for _ in audios]
+    out = [{"texts": [], "words": [], "swaps": 0, "offset": 0.0, "votes": {}, "probs": {}, "heard": {}, "heard_p": {}} for _ in audios]
     for b in range(0, len(index), per_batch):
         owner = [a for a, _ in index[b:b + per_batch]]
         with step():
@@ -395,9 +408,11 @@ def _transcribe(audios: list[np.ndarray], hotwords: list[str], languages: list[s
             o["offset"] += float(sub["attention_mask"][k].sum()) * hop
             o["texts"].append(final[k])
             if lid and fixed[a] is None and (wcount := len(final[k].split())):
-                lg, pr = lid[k]
+                lg, pr, heard, heard_p = lid[k]
                 o["votes"][lg] = o["votes"].get(lg, 0.0) + wcount
                 o["probs"][lg] = o["probs"].get(lg, 0.0) + wcount * pr
+                o["heard"][heard] = o["heard"].get(heard, 0.0) + wcount
+                o["heard_p"][heard] = o["heard_p"].get(heard, 0.0) + wcount * heard_p
     results = []
     for audio, language, o in zip(audios, fixed, out):
         if language is not None:
@@ -407,7 +422,9 @@ def _transcribe(audios: list[np.ndarray], hotwords: list[str], languages: list[s
             det_prob = o["probs"][det_lang] / o["votes"][det_lang]
         else:
             det_lang, det_prob = None, 0.0
+        heard = max(o["heard"], key=o["heard"].get) if o["heard"] else None
         results.append({
+            "_heard": (heard, o["heard_p"][heard] / o["heard"][heard]) if heard else (None, 0.0),  # all languages; not sent
             "text": " ".join(t for t in o["texts"] if t),
             "language": det_lang,
             "language_probability": round(det_prob, 4),
@@ -475,6 +492,7 @@ async def transcriptions(file: UploadFile = File(...), hotwords: str | None = Fo
                           model_name == DICTATE_MODEL), acct.gpu, acct.wait
 
     result, held, waited = await asyncio.to_thread(run)
+    result.pop("_heard", None)
     # gpu = time holding the GPU, waited = time queued behind other requests (load monitor on pii reads both)
     logger.info("%.0f s audio in %.1f s (gpu %.2f s, waited %.2f s), %d name swaps, language %s", len(audio) / SAMPLE_RATE,
                 time.time() - t0, held, waited, result["name_swaps"], result["language"])
