@@ -1,0 +1,28 @@
+name: Cohere transcription tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - services/cohere-transcription-service/**
+  pull_request:
+    paths:
+      - services/cohere-transcription-service/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cohere-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pytest numpy
+      - run: python -m pytest services/cohere-transcription-service/test_silence.py

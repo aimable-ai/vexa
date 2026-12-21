@@ -48,6 +48,6 @@ curl -m 5 http://<host>:8084/health   # from a host outside the allow-list: must
 | `GPU_MEMORY_GB` | 7 | Hard cap on this service's GPU memory, so it cannot starve the PII service or Whisper on a shared GPU |
 | `CHUNKS_PER_BATCH` | 4 | Chunks decoded together; lower it if the GPU runs out of memory |
 | `LIVE_GROUP` | 4 | Live windows decoded together; 8 gained nothing over 4 |
-| `GPU_SHARE_MAX` | 0.8 | Share of the GPU this service may hold over 10 s, so PII keeps the rest under load |
+| `GPU_SHARE_MAX` | 0.8 | Share of the GPU this service may hold over 10 s, so PII keeps the rest under load (`0` or `>= 1` disables the cap) |
 | `RECORDING_MAX_WAIT` | 2 | Seconds a recording's GPU step gives way to live windows; without a limit a recording never finishes under constant live load |
 | `MODEL_REVISION` | `48365bd` | Pinned model revision |
