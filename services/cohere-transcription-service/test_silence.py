@@ -71,6 +71,18 @@ def test_keep_spans_keeps_short_leading_and_trailing_silence():
     assert spans == [(0, 5 * SR)]
 
 
+def test_speech_seconds_leaves_out_a_long_pause():
+    audio = np.zeros(int(5.5 * SR), dtype=np.float32)
+
+    def seconds(talk):
+        with patch.multiple(silence, load_silero_vad=lambda: None, speech=lambda *a: talk):
+            return silence.speech_seconds(audio, SR)
+
+    assert seconds([(0, 2 * SR)]) == 2.4
+    assert seconds([(0, int(5.2 * SR))]) == 5.5  # a pause under 1 s counts
+    assert seconds([]) == 0.0
+
+
 def test_cut_and_restore_roundtrip_and_edge_cases():
     audio = np.arange(10 * SR, dtype=np.float32)
     spans = [(int(1.6 * SR), int(3.4 * SR)), (int(6.6 * SR), int(8.4 * SR))]
