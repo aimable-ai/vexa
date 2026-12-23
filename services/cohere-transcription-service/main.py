@@ -59,8 +59,8 @@ _LID_IDS = torch.tensor(
     [proc.apply_transcription_request(np.zeros(SAMPLE_RATE, dtype=np.float32), language=l)["decoder_input_ids"][0, -1].item() for l in _LID_LANGS],
     dtype=torch.long, device=DEVICE,
 )
-# A dictation's final pass leaves its candidate languages only for a clip this long and this sure of another one.
-ESCAPE_SAMPLES = SAMPLE_RATE * 5
+# A dictation's final pass leaves its candidate languages only for this much speech and this sure of another one.
+ESCAPE_SECONDS = 5
 ESCAPE_PROBABILITY = 0.95
 LIVE_MODEL = "cohere-live"  # the bot's `model` for live windows
 DICTATE_MODEL = "cohere-dictate"  # dictation's final pass: a person waits for it, so a full decode ahead of recordings
@@ -273,9 +273,10 @@ def transcribe(audio: np.ndarray, hotwords: str, language: str | tuple | None, l
         result = _transcribe([audio], [hotwords], [language], False, lambda: gpu_turn(True))[0]
         heard, p = result["_heard"]
         # The whole clip may leave the candidates when it is long and plainly another language: an Arabic speaker
-        # gets Arabic, and the client adds it to the candidates of its next drafts. Short audio never does (2.5 s of
-        # Dutch read as Arabic at 0.97).
-        if isinstance(language, tuple) and heard not in language and p >= ESCAPE_PROBABILITY and len(audio) >= ESCAPE_SAMPLES:
+        # gets Arabic, and the client adds it to the candidates of its next drafts. Short speech never does, however
+        # long the pause after it (2.5 s of Dutch read as Arabic at 0.97).
+        if (isinstance(language, tuple) and heard not in language and p >= ESCAPE_PROBABILITY
+                and silence.speech_seconds(audio, SAMPLE_RATE) >= ESCAPE_SECONDS):
             logger.info("dictation heard %s (%.2f) outside %s, decoded again in it", heard, p, ",".join(language))
             result = _transcribe([audio], [hotwords], [heard], False, lambda: gpu_turn(True))[0]
         return result

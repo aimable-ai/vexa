@@ -19,13 +19,13 @@ WORD_CLEARANCE = 0.6  # margin around transcribed words so normal intra-sentence
 vad = load_silero_vad()  # keeps state per call: one recording at a time
 
 
-def speech(audio: np.ndarray, sr: int) -> list[tuple[int, int]]:
+def speech(audio: np.ndarray, sr: int, model=vad) -> list[tuple[int, int]]:
     """Sample ranges Silero hears speech in. One CPU thread: the box's cores belong to the GPU services."""
     threads = torch.get_num_threads()
     torch.set_num_threads(1)
     try:
         # Silero's default min_speech_duration_ms=250 drops sub-250 ms noise blips that otherwise block silence cuts.
-        ts = get_speech_timestamps(torch.from_numpy(audio.copy()), vad, sampling_rate=sr, threshold=THRESHOLD,
+        ts = get_speech_timestamps(torch.from_numpy(audio.copy()), model, sampling_rate=sr, threshold=THRESHOLD,
                                    speech_pad_ms=0, min_silence_duration_ms=100, min_speech_duration_ms=250)
     finally:
         torch.set_num_threads(threads)
@@ -53,6 +53,13 @@ def keep_spans(talk: list[tuple[int, int]], n: int, sr: int) -> list[tuple[int, 
     if start < n:
         keep.append((start, n))
     return keep
+
+
+def speech_seconds(audio: np.ndarray, sr: int) -> float:
+    """Length without the stretches keep_spans cuts, 0 when Silero hears no speech. Loads its own Silero (~30 ms), as
+    `vad` may be busy with a recording."""
+    talk = speech(audio, sr, load_silero_vad())
+    return sum(e - s for s, e in keep_spans(talk, len(audio), sr)) / sr if talk else 0.0
 
 
 def missed(talk: list[tuple[int, int]], words: list[dict], n: int, sr: int) -> list[tuple[int, int]]:
