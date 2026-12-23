@@ -46,6 +46,7 @@ import type { RemoteAudioActivityTap } from './aloneness.js';
 import type { SpeakerIds } from './speaker-ids.js';
 import { createTtsPlayback } from './tts-playback.js';
 import { startVideoRecording } from './video.js';
+import { createNoAudioAlarm, keepNativeTeamsAudio } from './teams-audio.js';
 
 /** Float32 PCM → base64 of its little-endian bytes — the EXACT codec wire payload, so a stored
  *  captured-signal.v1 frame round-trips through @vexa/capture-codec (encode→decode→same PCM). */
@@ -610,6 +611,7 @@ export async function launchBrowser(inv: Invocation): Promise<BrowserSession> {
   // AIM-2918: Teams needs H.264 for the camera, which Playwright's Chromium lacks (Dockerfile).
   const executablePath = inv.platform === 'teams' ? '/opt/chrome-linux64/chrome' : undefined;
   const { context, page } = await launchPersistentBrowser({ dataDir, args, executablePath });
+  if (inv.platform === 'teams') await keepNativeTeamsAudio(context);
 
   // Voice-agent gate the page reads to decide whether to keep the mic hot (production parity).
   await context.addInitScript(`window.__vexa_voice_agent_enabled = ${!!inv.voiceAgentEnabled};`);
@@ -746,6 +748,7 @@ export async function startCaptureBridge(
   // check), so the proven O6 capture path is byte-for-byte unchanged. captureFrame is fire-and-forget.
   const tee = makeTelemetryTap(lane, telemetry);
   const observeRemoteAudio = makeRemoteAudioEnergyTap(activity);
+  const noAudioAlarm = createNoAudioAlarm();
 
   // ── Node-side frame sink: one capture.v1 frame crossing the Playwright boundary. ──
   // The page serializes PCM as a plain number[] (Array.from(Float32Array)); we restore the
@@ -756,6 +759,7 @@ export async function startCaptureBridge(
     const ts = tsMs ?? Date.now();
     observeRemoteAudio(pcm);
     tee(speakerIndex, pcm, ts);                                 // O-TEL-1: tap BEFORE the pipeline
+    noAudioAlarm.audio();
     if (mixed) pipeline.feedMixedAudio(pcm, ts);
     else pipeline.feedAudio(speakerIndex, undefined, pcm, ts); // glow name is bound page-side in the v1 producer; channel index here
   };
@@ -809,7 +813,10 @@ export async function startCaptureBridge(
     if (!String(e.message).includes('already registered')) throw e;
   });
   await page.exposeFunction('__vexaNamedAudioData', onNamedAudio).catch(() => { /* optional */ });
-  await page.exposeFunction('__vexaSpeakerHint', onSpeakerHint).catch(() => { /* optional */ });
+  await page.exposeFunction('__vexaSpeakerHint', (name: string, tMs?: number, isEnd?: boolean): void => {
+    if (inv.platform === 'teams' && !isEnd) noAudioAlarm.speaking();
+    onSpeakerHint(name, tMs, isEnd);
+  }).catch(() => { /* optional */ });
   await page.exposeFunction('__vexaRoster', (participants: { id: string; name: string }[]): void => speakerIds?.recordRoster(participants)).catch(() => { /* optional */ });
   await page.exposeFunction('__vexaTeamsCaption', onTeamsCaption).catch(() => { /* optional */ });
   await page.exposeFunction('__vexaCsrc', onCsrc).catch(() => { /* optional */ });

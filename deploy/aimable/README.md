@@ -19,3 +19,7 @@ script header. Log: `~/aimable-deploy/deploy.log`.
 Rollback by hand: `touch ~/aimable-deploy/paused` (otherwise cron re-applies `:deploy` within a
 minute), copy the newest `docker-compose.override.yml.bak-*` back, `docker compose up -d --no-deps
 meeting-api runtime`. Add the bad `repo:sha-…` to `~/aimable-deploy/failed`, then remove `paused`.
+
+No-audio alert (once): copy `no_audio_alert.sh` to `~/` and add
+`*/2 * * * * $HOME/no_audio_alert.sh <slack webhook>` to cron. It posts when a live Teams bot sees
+people speak but receives no sound.
