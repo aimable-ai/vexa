@@ -138,7 +138,8 @@ export function createMeetingChat(opts: MeetingChatOptions): MeetingChat {
     const parts = platform === 'google_meet' ? splitChatText(t, MEET_MAX_CHARS) : [t];
     for (const part of parts) {
       sent.push({ text: part, at: now() });
-      if (!(await ops.type(part))) { log(`send failed: ${part.slice(0, 60)}`); return; }
+      // false = the panel did not open and nothing was typed, so trying again can't send it twice.
+      if (!(await ops.type(part)) && !(await ops.type(part))) { log(`send failed: ${part.slice(0, 60)}`); return; }
       log(`sent: ${part.slice(0, 60)}`);
     }
   };
@@ -289,13 +290,18 @@ export function pageChatOps(page: Page, platform: string): ChatPageOps {
       await dismissPopup();
       await btn.click({ timeout: 3000 }).catch(() => {});
     }
-    return input().waitFor({ state: 'visible', timeout: 3000 }).then(() => true, () => false);
+    // Teams can take over 3 s to load the chat the first time; clicking again then would close it.
+    return input().waitFor({ state: 'visible', timeout: 10_000 }).then(() => true, () => false);
   };
 
   // The page keeps rendering new messages after the panel was opened once and closed again, so the bot
   // closes it: the meeting then gets the full width in the recording.
+  // Meet ignores a click on the chat button in the first ~300 ms after closing, hence the pause.
   const closePanel = async (): Promise<void> => {
-    if (await inputVisible()) await (await chatButton())?.click({ timeout: 3000 }).catch(() => {});
+    if (!(await inputVisible())) return;
+    await (await chatButton())?.click({ timeout: 3000 }).catch(() => {});
+    await input().waitFor({ state: 'hidden', timeout: 3000 }).catch(() => {});
+    await page.waitForTimeout(500);
   };
 
   // The watcher and a send can use the panel at the same time; a second click would toggle it back.
@@ -306,7 +312,8 @@ export function pageChatOps(page: Page, platform: string): ChatPageOps {
     return run;
   };
   const open = (): Promise<boolean> => alone(async () => {
-    if (await input().count().catch(() => 0)) return true;
+    // Opened before and closed again. A panel that is still showing (a failed close) gets closed below.
+    if (await input().count().catch(() => 0) && !(await inputVisible())) return true;
     const ok = await openPanel();
     await closePanel();
     return ok;
@@ -320,21 +327,24 @@ export function pageChatOps(page: Page, platform: string): ChatPageOps {
     },
     type: (text: string) => alone(async () => {
       if (!(await openPanel())) return false;
-      const box = input();
-      if (!(await box.click({ timeout: 3000 }).then(() => true, () => false))) {
-        // A popup can also appear mid-meeting, over the open panel.
-        await dismissPopup();
-        await box.click({ timeout: 3000 });
+      try {
+        const box = input();
+        if (!(await box.click({ timeout: 3000 }).then(() => true, () => false))) {
+          // A popup can also appear mid-meeting, over the open panel.
+          await dismissPopup();
+          await box.click({ timeout: 3000 });
+        }
+        if (platform === 'teams') {
+          // Real key events so Teams' editor registers the text (proven in 0.10).
+          await page.keyboard.type(text, { delay: 10 });
+        } else {
+          await box.fill(text);
+        }
+        await page.waitForTimeout(150);
+        await page.keyboard.press('Enter');
+      } finally {
+        await closePanel();
       }
-      if (platform === 'teams') {
-        // Real key events so Teams' editor registers the text (proven in 0.10).
-        await page.keyboard.type(text, { delay: 10 });
-      } else {
-        await box.fill(text);
-      }
-      await page.waitForTimeout(150);
-      await page.keyboard.press('Enter');
-      await closePanel();
       return true;
     }),
   };

@@ -4,10 +4,11 @@
  *   • Meet text over 500 chars goes out in parts;
  *   • the watcher retries a panel that did not open, seeds on the first open (no replay),
  *     publishes each NEW message once with the exact wire shape, RPUSHes the payload capped + TTL'd, and flags the bot's own messages.
+ *   • the bot closes the chat panel again after every use, also when it opens or closes slowly.
  * Run: pnpm exec tsx src/meeting-chat.test.ts
  */
 import {
-  createMeetingChat, chatChannel, chatListKey, CHAT_LIST_MAX, CHAT_LIST_TTL_S,
+  createMeetingChat, pageChatOps, chatChannel, chatListKey, CHAT_LIST_MAX, CHAT_LIST_TTL_S,
   type ChatPageOps, type ChatRedis, type ScrapedMessage,
 } from './meeting-chat.js';
 
@@ -40,6 +41,39 @@ function fakes() {
     async appendCapped(key, value, max, ttl) { pushed.push([key, value, max, ttl]); },
   };
   return { panel, typed, published, pushed, ops, redis, get overlap() { return overlap; } };
+}
+
+/** A page whose chat button toggles the panel, which takes a moment to open and to close. */
+function fakePage(openMs: number, closeMs: number) {
+  const s = { exists: false, open: false, visible: false, deafUntil: 0, delivered: [] as string[], text: '' };
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const until = async (ok: () => boolean, ms: number) => {
+    for (const end = Date.now() + ms; !ok(); await wait(2)) if (Date.now() > end) throw new Error('timeout');
+  };
+  const button = {
+    isVisible: async () => true,
+    click: async () => {
+      if (Date.now() < s.deafUntil) return;   // Meet ignores the button just after closing
+      if (s.open) s.deafUntil = Date.now() + closeMs + 20;
+      s.open = !s.open;
+      const to = s.open;
+      setTimeout(() => { s.exists = true; s.visible = to; }, to ? openMs : closeMs);
+    },
+  };
+  const input = {
+    count: async () => (s.exists ? 1 : 0),
+    isVisible: async () => s.visible,
+    waitFor: ({ state }: { state: string }) => until(() => s.visible === (state === 'visible'), 60),
+    click: async () => { if (!s.open) throw new Error('the panel is closing'); },
+    fill: async (t: string) => { s.text = t; },
+  };
+  const page = {
+    isClosed: () => false,
+    locator: (sel: string) => ({ first: () => (sel.includes('dialog') ? { isVisible: async () => false } : sel.includes('textarea') ? input : button) }),
+    keyboard: { press: async (k: string) => { if (k === 'Enter') s.delivered.push(s.text); } },
+    waitForTimeout: (ms: number) => wait(ms / 10),
+  };
+  return { s, ops: pageChatOps(page as any, 'google_meet') };
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 30));
@@ -151,6 +185,24 @@ async function main(): Promise<void> {
     await tick();
     check('scrape failure is contained', calls > 1);
     chat.stop();
+  }
+
+  // ── the chat panel is closed again after every use ──
+  {
+    const { s: panel, ops } = fakePage(5, 20);
+    await ops.open();
+    const ok: boolean[] = [];
+    for (const part of ['1', '2', '3']) ok.push(await ops.type(part).catch(() => false));
+    check('slow close: every part of a long message is sent', ok.every(Boolean) && panel.delivered.join() === '1,2,3', panel.delivered.join());
+    check('slow close: the panel ends closed', !panel.visible);
+  }
+  {
+    const { s: panel, ops } = fakePage(90, 5);
+    await ops.open();   // gives up before the panel shows
+    await new Promise((r) => setTimeout(r, 60));
+    const leftOpen = panel.visible;
+    await ops.open();   // the next poll
+    check('slow open: the next poll closes the panel', leftOpen && !panel.visible);
   }
 
   console.log(failed ? `\n❌ ${failed} check(s) failed` : '\n✅ meeting-chat: all checks passed');
