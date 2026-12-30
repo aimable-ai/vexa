@@ -182,6 +182,9 @@ const SELECTORS = {
   },
 } as const;
 
+/** The chat input sits this far inside its panel (px). */
+const CHAT_INPUT_INSET = 17;
+
 /** Info popups that cover the meeting after the join (Meet: "Others may see your video differently"). */
 const POPUP_DISMISS = '[role="dialog"] button:has-text("Got it"), [role="dialog"] button:has-text("Dismiss"), [role="dialog"] button:has-text("Close")';
 
@@ -257,6 +260,22 @@ function scrapeTeams(): ScrapedMessage[] {
     out.push({ key, sender, text });
   }
   return out;
+}
+
+/** Where the open chat panel starts (px from the left of the page); null when it doesn't open in time. */
+export async function chatPanelLeft(page: Page, platform: string, timeoutMs: number): Promise<number | null> {
+  const input = page.locator(SELECTORS[platform === 'teams' ? 'teams' : 'google_meet'].input.join(', ')).first();
+  try {
+    await input.waitFor({ state: 'visible', timeout: timeoutMs });
+    // The panel slides in: take its place once it stands still.
+    for (let last = NaN, i = 0; i < 20; i++) {
+      const x = (await input.boundingBox())?.x ?? NaN;
+      if (x === last) return x - CHAT_INPUT_INSET;
+      last = x;
+      await page.waitForTimeout(250);
+    }
+    return null;
+  } catch { return null; }
 }
 
 export function pageChatOps(page: Page, platform: string): ChatPageOps {

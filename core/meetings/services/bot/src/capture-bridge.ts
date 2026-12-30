@@ -608,7 +608,8 @@ export async function launchBrowser(inv: Invocation): Promise<BrowserSession> {
   // join args win on conflict (later wins in Chromium arg parsing).
   // Fixed window at 0,0 for the meeting video (video.ts). Google Meet only sends a shared screen at the
   // size the page shows it: this size, with camera tiles and chat, leaves it 1280x720.
-  const args = [...getAuthenticatedBrowserArgs(), ...getJoinBrowserArgs(), '--window-position=0,0', '--window-size=1760,1290'];
+  const windowSize = inv.captureModes?.includes('video') ? '1760,1290' : '1280,860';
+  const args = [...getAuthenticatedBrowserArgs(), ...getJoinBrowserArgs(), '--window-position=0,0', `--window-size=${windowSize}`];
   // AIM-2918: Teams needs H.264 for the camera, which Playwright's Chromium lacks (Dockerfile).
   const executablePath = inv.platform === 'teams' ? '/opt/chrome-linux64/chrome' : undefined;
   const { context, page } = await launchPersistentBrowser({ dataDir, args, executablePath });
@@ -1316,19 +1317,22 @@ export async function startRecording(page: Page, inv: Invocation, recording: Bot
     }
   }, timesliceMs).catch((e) => { console.error(`[bot] recording bridge: page-side start failed: ${String(e)}`); });
 
+  // Not awaited: it waits for the chat panel, and the transcription starts after this function.
+  const stopping = new AbortController();
   const stopVideo = inv.captureModes?.includes('video')
-    ? await startVideoRecording(page, inv, (m) => console.log(`[bot] ${m}`))
+    ? startVideoRecording(page, inv, (m) => console.log(`[bot] ${m}`), stopping.signal)
         .catch((e) => { console.error(`[bot] video: start failed: ${String(e)}`); return null; })
     : null;
 
   // Stop fn: stop the recorder so it flushes the final (isFinal) chunk → master assembly.
   return async () => {
+    stopping.abort();
     await Promise.all([
       page.evaluate(async () => {
         const w = (globalThis as any) as Record<string, any>;
         try { await w.__vexaRecordingTap?.stop?.(); } catch { /* best-effort */ }
       }).catch(() => { /* page already gone */ }),
-      stopVideo?.(),
+      stopVideo?.then((stop) => stop?.()),
     ]);
   };
 }
