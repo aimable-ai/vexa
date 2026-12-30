@@ -17,3 +17,4 @@ export { createGmeetCaptureV1, pickBoundName } from "./gmeet-capture-v1.js";
 export type { GmeetCaptureV1, GmeetCaptureV1Options } from "./gmeet-capture-v1.js";
 export { GmeetChannelBinder } from "./gmeet-channel-binder.js";
 export type { GmeetChannelBinderOptions } from "./gmeet-channel-binder.js";
+export { pcmToBase64 } from "./pcm-wire.js";

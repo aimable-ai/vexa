@@ -82,7 +82,7 @@ export function buildVirtualCameraInitScript(avatar: string | null): string {
     var flip = false;
     setInterval(function () {
       try { var p = ctx.getImageData(0, 0, 1, 1); p.data[3] = flip ? 254 : 255; flip = !flip; ctx.putImageData(p, 0, 0); } catch (e) {}
-    }, 200);
+    }, 2000);
     var attach = function () { document.body ? document.body.appendChild(canvas) : document.addEventListener('DOMContentLoaded', attach); };
     attach();
 
