@@ -714,6 +714,26 @@ export async function launchBrowser(inv: Invocation): Promise<BrowserSession> {
   };
 }
 
+/** Others in the meeting as the page shows them; undefined unless the page still looks like a
+ *  meeting we are in (own Meet tile, Teams Leave button), so a broken page never reads as empty. */
+async function countOthers(page: Page, botName: string): Promise<number | undefined> {
+  return page.evaluate((botName) => {
+    const w = (globalThis as any) as Record<string, any>;
+    if (w.__vexaTeamsSpeakers) {
+      const inMeeting = w.document.querySelector('#hangup-button, [data-tid="hangup-main-btn"]');
+      return inMeeting ? w.__vexaTeamsSpeakers.countOthers() as number : undefined;
+    }
+    const names = new Map<string, string>();
+    for (const tile of w.document.querySelectorAll('[data-participant-id]')) {
+      const id = tile.getAttribute('data-participant-id');
+      const labels = [...tile.querySelectorAll('span.notranslate')].map((el: any) => el.textContent.trim());
+      names.set(id, labels.find(Boolean) ?? names.get(id) ?? id);
+    }
+    const others = new Set(names.values());
+    return others.delete(botName) ? others.size : undefined;
+  }, botName).catch(() => undefined);
+}
+
 /**
  * Wire the page-side capture to pipeline.feedAudio. Exposes the Node bridge binding
  * `__vexaPerSpeakerAudioData(speakerIndex, samples[], tsMs?)` and starts the in-page capture
@@ -1209,8 +1229,20 @@ export async function startCaptureBridge(
       .catch(() => { /* the helper already swallows + observes */ });
   }
 
+  let others: number | undefined;
+  const othersTimer = activity && (inv.platform === 'google_meet' || inv.platform === 'teams')
+    ? setInterval(() => {
+      void countOthers(page, inv.botName).then((n) => {
+        if (n !== others) console.log(`[bot] others in the meeting: ${n ?? 'unknown'}`);
+        others = n;
+        activity.observeOthers(n);
+      });
+    }, 1_000) : null;
+  othersTimer?.unref?.();
+
   // Stop fn: tear the page-side capture down on teardown (best-effort; the page may be closing).
   return async () => {
+    if (othersTimer) clearInterval(othersTimer);
     if (countersTimer) clearInterval(countersTimer);
     activity?.unavailable();
     await page.evaluate(() => {

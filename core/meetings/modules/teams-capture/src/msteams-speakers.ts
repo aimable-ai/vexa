@@ -697,6 +697,8 @@ export interface TeamsSpeakers {
   getSpeaking(): string[];
   /** Coverage + liveness snapshot; callers surface it, never act on it. */
   health(): TeamsSpeakerHealth;
+  /** Participants other than the bot, a lower bound; 0 always comes from a fresh scan. */
+  countOthers(): number;
   destroy(): void;
 }
 
@@ -716,6 +718,7 @@ export function createTeamsSpeakers(opts: TeamsSpeakersOptions): TeamsSpeakers {
   // The old code returned silently on a missing outline, so 3 of 4 participants
   // were invisible: not observed, not named, and not reported as missing.
   const coverage = { found: 0, observable: 0, roster: 0 };
+  let others = 0;
   let transitions = 0;          // entries into the speaking state, cumulative
   let lastSpeakingAt = now();   // anchor for the indicator-silent window
   let coverageWarned = false;
@@ -1298,6 +1301,7 @@ export function createTeamsSpeakers(opts: TeamsSpeakersOptions): TeamsSpeakers {
     scanCounter++;
     const namesThisScan = new Set<string>();
     let unresolvedParticipantSurfaces = 0;
+    let bareAvatars = 0;
     // SECOND SURFACE: the roster panel, if the meeting has it open. Read FIRST and merged into the
     // same stream — a name is a name whichever surface showed it — but counted separately, because
     // "the tiles are gone and the panel saved us" is exactly the state worth being able to see in a
@@ -1328,7 +1332,11 @@ export function createTeamsSpeakers(opts: TeamsSpeakersOptions): TeamsSpeakers {
           else {
             const rosterName = extractTeamsSpeakerName(surface, { nameContext });
             if (rosterName) namesThisScan.add(rosterName);
-            else unresolvedParticipantSurfaces++;
+            else {
+              unresolvedParticipantSurfaces++;
+              // The bot's own avatar on "Waiting for others to join..."; people sit in a stream tile.
+              if (matchesSelector(surface, '[data-tid="participant-avatar"]')) bareAvatars++;
+            }
           }
           if (hasRequiredSignal(surface)) { observable++; observeParticipant(surface); }
           else emitSignalAbsent(surface);   // counted and reported, never hinted
@@ -1356,6 +1364,7 @@ export function createTeamsSpeakers(opts: TeamsSpeakersOptions): TeamsSpeakers {
     const unresolvedPanelParticipants = Math.max(
       0, nonSelfPanelEntries.length - distinctUsablePanelNames.size);
     const participants = usableNames.size + unresolvedParticipantSurfaces + unresolvedPanelParticipants;
+    others = usableNames.size || Math.min(1, participants - bareAvatars);   // unnamed surfaces may be one person twice
     const coverageKey = `${usableNames.size}/${participants}`;
     if (coverageKey !== lastCoverageKey) {
       lastCoverageKey = coverageKey;
@@ -1405,6 +1414,7 @@ export function createTeamsSpeakers(opts: TeamsSpeakersOptions): TeamsSpeakers {
             if (child instanceof HTMLElement) removed.add(canonicalParticipantSurface(child));
           });
         }
+        if (removed.size) others = 0;   // countOthers() rescans
         for (const surface of removed) {
           const identity = cache.get(surface);
           if (identity) removeParticipant(identity);
@@ -1461,6 +1471,10 @@ export function createTeamsSpeakers(opts: TeamsSpeakersOptions): TeamsSpeakers {
         transitions,
         roster: coverage.roster,
       };
+    },
+    countOthers(): number {
+      if (others === 0) scanAndObserveAll();
+      return others;
     },
     destroy(): void {
       destroyed = true;

@@ -1,6 +1,7 @@
 /** Deterministic proof for silence-based active-phase aloneness. */
 import {
   DEFAULT_ALONE_SILENCE_WINDOW_MS,
+  EMPTY_ROOM_MS,
   createRemoteAudioActivityTap,
   createSilenceAlonenessSource,
   resolveAloneSilenceWindowMs,
@@ -166,6 +167,28 @@ function fixture(windowMs = 1_000, startupMs?: number) {
   joined.activity.unavailable();
   joined.clock.advance(10_000); joined.scheduler.tick();
   check('a track seen once never ends as startup_alone', later.length === 0);
+}
+
+// Everyone gone after 2+ others met leaves after EMPTY_ROOM_MS; every other case waits for silence.
+{
+  const run = (counts: (number | undefined)[], soundAfter = false): string => {
+    const f = fixture(DEFAULT_ALONE_SILENCE_WINDOW_MS);
+    const reasons: string[] = [];
+    f.activity.ready();
+    f.source.onAlone((reason) => reasons.push(reason));
+    for (const count of counts) f.activity.observeOthers(count);
+    f.clock.advance(EMPTY_ROOM_MS); f.scheduler.tick();
+    if (reasons.length) return 'left on one reading';
+    if (soundAfter) f.activity.observeRemoteEnergy(loudEnergy);
+    f.activity.observeOthers(counts.at(-1)); f.scheduler.tick();
+    return reasons.join();
+  };
+  check('everyone gone leaves', run([1, 2, 1, 0]) === 'left_alone');
+  check('one person still in stays', run([2, 1]) === '');
+  check('someone coming back stays', run([2, 0, 1]) === '');
+  check('only ever one other person waits for silence', run([1, 0]) === '');
+  check('an unreadable page is not an empty meeting', run([2, 0, undefined]) === '');
+  check('sound from a room that looks empty stays', run([2, 0], true) === '');
 }
 
 // Stopping the subscription prevents a later terminal verdict.
