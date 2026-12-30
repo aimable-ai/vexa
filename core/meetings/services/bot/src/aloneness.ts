@@ -3,6 +3,8 @@ import type { AlonenessSource } from './ports.js';
 
 export const DEFAULT_ALONE_SILENCE_WINDOW_MS = 10 * 60 * 1000;
 export const DEFAULT_ALONENESS_POLL_MS = 1_500;
+/** Everyone gone this long ends the meeting, once 2 or more others were in it together. */
+export const EMPTY_ROOM_MS = 2_000;
 /** Presence floor for a DELIVERED remote frame — deliberately 0 (arrival is the signal).
  *
  *  Capture is the single silence oracle: the page emits a frame only when its PEAK sample exceeds
@@ -23,6 +25,8 @@ export const REMOTE_AUDIO_ENERGY_FLOOR = 0;
 export interface RemoteAudioActivitySnapshot {
   available: boolean;
   lastRemoteAudioAt?: number;
+  /** How long the page has shown nobody else, in a meeting that had 2 or more others. */
+  emptyForMs?: number;
 }
 
 export interface RemoteAudioActivitySource {
@@ -34,6 +38,8 @@ export interface RemoteAudioActivityTap extends RemoteAudioActivitySource {
   ready(): void;
   /** Record one REMOTE frame's RMS energy. Local bot speech never enters this seam. */
   observeRemoteEnergy(energy: number): void;
+  /** How many others the meeting page shows; undefined when the page can't tell. */
+  observeOthers(count: number | undefined): void;
   /** Capture stopped or failed; aloneness must fail closed until it is ready again. */
   unavailable(): void;
 }
@@ -58,6 +64,9 @@ export function createRemoteAudioActivityTap(options: {
   const now = options.now ?? Date.now;
   const energyFloor = options.energyFloor ?? REMOTE_AUDIO_ENERGY_FLOOR;
   let state: RemoteAudioActivitySnapshot = { available: false };
+  let met = false;
+  let emptySince: number | undefined;
+  let emptyForMs = 0;
 
   return {
     ready(): void {
@@ -67,12 +76,19 @@ export function createRemoteAudioActivityTap(options: {
       // Digital silence (or a nonsense reading) is not presence; every other delivered frame is.
       if (!state.available || !Number.isFinite(energy) || energy <= 0 || energy < energyFloor) return;
       state = { available: true, lastRemoteAudioAt: now() };
+      emptySince = undefined;
+      emptyForMs = 0;
+    },
+    observeOthers(count): void {
+      if (count !== undefined && count >= 2) met = true;
+      emptySince = met && count === 0 ? emptySince ?? now() : undefined;
+      emptyForMs = emptySince === undefined ? 0 : now() - emptySince;
     },
     unavailable(): void {
       state = { available: false };
     },
     snapshot(): RemoteAudioActivitySnapshot {
-      return { ...state };
+      return { ...state, emptyForMs };
     },
   };
 }
@@ -147,6 +163,13 @@ export function createSilenceAlonenessSource(options: {
           stop();
           log(`aloneness: no remote audio since admission (startup_ms=${options.startupMs})`);
           callback('startup_alone');
+          return;
+        }
+        if ((snapshot.emptyForMs ?? 0) >= EMPTY_ROOM_MS) {
+          fired = true;
+          stop();
+          log(`aloneness: everyone left (empty_ms=${snapshot.emptyForMs})`);
+          callback('left_alone');
           return;
         }
         for (const adapter of adapters) {

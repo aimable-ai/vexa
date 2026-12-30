@@ -129,6 +129,7 @@ function main(): void {
     const tap = makeRemoteAudioEnergyTap({
       ready() { /* readiness is driven by page capture start */ },
       observeRemoteEnergy(energy) { energies.push(energy); },
+      observeOthers() {},
       unavailable() { /* teardown is driven by the capture bridge */ },
       snapshot() { return { available: true, lastRemoteAudioAt: 0 }; },
     });

@@ -686,6 +686,20 @@ const ofType = (observations: TeamsProducerObservation[], type: string): TeamsPr
   h.watcher.destroy();
 }
 {
+  // "Waiting for others to join..." shows the bot's own avatar, with no name and no stream tile.
+  const avatar = () => new FakeEl('div', { 'data-tid': 'participant-avatar' });
+  const count = async (tiles: FakeEl[]) => {
+    const h = start(tiles, { selfName: 'Vexa' });
+    await settle();
+    const n = h.watcher.countOthers();
+    h.watcher.destroy();
+    return n;
+  };
+  check('countOthers: a bare avatar is nobody', await count([avatar()]) === 0);
+  check('countOthers: an unnamed tile is still somebody',
+    await count([avatar(), makeTile('p2', 'video-stream-2', { outline: false }).tile]) === 1);
+}
+{
   // Roster corroboration end-to-end: a participant whose display name is genuinely bare lowercase
   // enters the roster because the PANEL lists them, while a bare label present only on a tile does
   // not. Both surfaces are read in one scan, and only one of them is name-authoritative.
