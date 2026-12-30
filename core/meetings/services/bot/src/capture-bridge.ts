@@ -607,7 +607,7 @@ export async function launchBrowser(inv: Invocation): Promise<BrowserSession> {
   // joins; getJoinBrowserArgs() adds the fake-device / autoplay flags the join lane needs. The
   // join args win on conflict (later wins in Chromium arg parsing).
   // Fixed window at 0,0 for the meeting video (video.ts). Google Meet only sends a shared screen at the
-  // size the page shows it: this size, with camera tiles and chat, leaves it 1280x720.
+  // size the page shows it: this size, with camera tiles, leaves it 1280x720.
   const windowSize = inv.captureModes?.includes('video') ? '1760,1290' : '1280,860';
   const args = [...getAuthenticatedBrowserArgs(), ...getJoinBrowserArgs(), '--window-position=0,0', `--window-size=${windowSize}`];
   // AIM-2918: Teams needs H.264 for the camera, which Playwright's Chromium lacks (Dockerfile).
@@ -1317,22 +1317,19 @@ export async function startRecording(page: Page, inv: Invocation, recording: Bot
     }
   }, timesliceMs).catch((e) => { console.error(`[bot] recording bridge: page-side start failed: ${String(e)}`); });
 
-  // Not awaited: it waits for the chat panel, and the transcription starts after this function.
-  const stopping = new AbortController();
   const stopVideo = inv.captureModes?.includes('video')
-    ? startVideoRecording(page, inv, (m) => console.log(`[bot] ${m}`), stopping.signal)
+    ? await startVideoRecording(page, inv, (m) => console.log(`[bot] ${m}`))
         .catch((e) => { console.error(`[bot] video: start failed: ${String(e)}`); return null; })
     : null;
 
   // Stop fn: stop the recorder so it flushes the final (isFinal) chunk → master assembly.
   return async () => {
-    stopping.abort();
     await Promise.all([
       page.evaluate(async () => {
         const w = (globalThis as any) as Record<string, any>;
         try { await w.__vexaRecordingTap?.stop?.(); } catch { /* best-effort */ }
       }).catch(() => { /* page already gone */ }),
-      stopVideo?.then((stop) => stop?.()),
+      stopVideo?.(),
     ]);
   };
 }

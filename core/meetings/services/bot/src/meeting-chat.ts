@@ -15,7 +15,7 @@ export interface ChatPayload { sender: string; text: string; timestamp: number; 
 /** One message as scraped from the panel. `key` is stable per message (dedupe). */
 export interface ScrapedMessage { key: string; sender: string; text: string }
 
-/** Browser legs. `scrape` returns every message currently rendered in the chat panel. */
+/** Browser legs. `open` makes sure the page renders chat messages; `scrape` returns all of them. */
 export interface ChatPageOps {
   open(): Promise<boolean>;
   scrape(): Promise<ScrapedMessage[]>;
@@ -115,7 +115,7 @@ export function createMeetingChat(opts: MeetingChatOptions): MeetingChat {
     if (polling || stopped) return;
     polling = true;
     try {
-      // The panel only renders messages while open; a failed open is retried on the next poll.
+      // A failed open is retried on the next poll.
       if (!(await ops.open())) return;
       const messages = await ops.scrape();
       // Seed on the first open: only messages that appear after it are published (no history replay).
@@ -181,9 +181,6 @@ const SELECTORS = {
     input: ['[data-tid="ckeditor"][contenteditable="true"]', '[contenteditable="true"][aria-label*="message" i]', '[contenteditable="true"][data-tid*="message"]', 'div[role="textbox"][contenteditable="true"]'],
   },
 } as const;
-
-/** The chat input sits this far inside its panel (px). */
-const CHAT_INPUT_INSET = 17;
 
 /** Info popups that cover the meeting after the join (Meet: "Others may see your video differently"). */
 const POPUP_DISMISS = '[role="dialog"] button:has-text("Got it"), [role="dialog"] button:has-text("Dismiss"), [role="dialog"] button:has-text("Close")';
@@ -262,22 +259,6 @@ function scrapeTeams(): ScrapedMessage[] {
   return out;
 }
 
-/** Where the open chat panel starts (px from the left of the page); null when it doesn't open in time. */
-export async function chatPanelLeft(page: Page, platform: string, timeoutMs: number): Promise<number | null> {
-  const input = page.locator(SELECTORS[platform === 'teams' ? 'teams' : 'google_meet'].input.join(', ')).first();
-  try {
-    await input.waitFor({ state: 'visible', timeout: timeoutMs });
-    // The panel slides in: take its place once it stands still.
-    for (let last = NaN, i = 0; i < 20; i++) {
-      const x = (await input.boundingBox())?.x ?? NaN;
-      if (x === last) return x - CHAT_INPUT_INSET;
-      last = x;
-      await page.waitForTimeout(250);
-    }
-    return null;
-  } catch { return null; }
-}
-
 export function pageChatOps(page: Page, platform: string): ChatPageOps {
   const sel = platform === 'teams' ? SELECTORS.teams : SELECTORS.google_meet;
   const input = () => page.locator(sel.input.join(', ')).first();
@@ -311,9 +292,25 @@ export function pageChatOps(page: Page, platform: string): ChatPageOps {
     return input().waitFor({ state: 'visible', timeout: 3000 }).then(() => true, () => false);
   };
 
-  // The watcher and a send can open at the same time; a second click would close the panel again.
-  let opening: Promise<boolean> | null = null;
-  const open = (): Promise<boolean> => (opening ??= openPanel().finally(() => { opening = null; }));
+  // The page keeps rendering new messages after the panel was opened once and closed again, so the bot
+  // closes it: the meeting then gets the full width in the recording.
+  const closePanel = async (): Promise<void> => {
+    if (await inputVisible()) await (await chatButton())?.click({ timeout: 3000 }).catch(() => {});
+  };
+
+  // The watcher and a send can use the panel at the same time; a second click would toggle it back.
+  let busy: Promise<unknown> = Promise.resolve();
+  const alone = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = busy.then(fn);
+    busy = run.catch(() => {});
+    return run;
+  };
+  const open = (): Promise<boolean> => alone(async () => {
+    if (await input().count().catch(() => 0)) return true;
+    const ok = await openPanel();
+    await closePanel();
+    return ok;
+  });
 
   return {
     open,
@@ -321,8 +318,8 @@ export function pageChatOps(page: Page, platform: string): ChatPageOps {
       if (page.isClosed()) return [];
       return page.evaluate(platform === 'teams' ? scrapeTeams : scrapeMeet);
     },
-    async type(text: string) {
-      if (!(await open())) return false;
+    type: (text: string) => alone(async () => {
+      if (!(await openPanel())) return false;
       const box = input();
       if (!(await box.click({ timeout: 3000 }).then(() => true, () => false))) {
         // A popup can also appear mid-meeting, over the open panel.
@@ -337,7 +334,8 @@ export function pageChatOps(page: Page, platform: string): ChatPageOps {
       }
       await page.waitForTimeout(150);
       await page.keyboard.press('Enter');
+      await closePanel();
       return true;
-    },
+    }),
   };
 }

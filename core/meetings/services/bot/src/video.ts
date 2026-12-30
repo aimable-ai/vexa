@@ -1,58 +1,49 @@
 /**
- * Meeting video: ffmpeg grabs the shared screen and camera tiles off the Xvfb display (on Meet and
- * Teams without the top bar, buttons and chat) as fragmented H.264 MP4 on stdout; the bytes are
- * uploaded every few seconds as recording.v1 chunks with media_type "video", so meeting-api's
- * byte-concat master is one playable MP4 and a crash keeps every part.
+ * Meeting video: ffmpeg grabs the meeting page area of the Xvfb display (on Meet and Teams with the
+ * bars, buttons and popups hidden) as fragmented H.264 MP4 on stdout; the bytes are uploaded every
+ * few seconds as recording.v1 chunks with media_type "video", so meeting-api's byte-concat master
+ * is one playable MP4 and a crash keeps every part.
  */
 import { spawn } from 'child_process';
 import type { Page } from '@vexa/remote-browser';
 import { RecordingService } from '@vexa/recording';
 import type { Invocation } from './config.js';
-import { chatPanelLeft } from './meeting-chat.js';
 
 const FLUSH_MS = 15_000;
-const CHAT_OPEN_MS = 10_000;
-/** Height of the top bar and the button bar on the meeting page (px). */
-const BARS: Record<string, { top: number; bottom: number }> = {
-  google_meet: { top: 56, bottom: 80 },
-  teams: { top: 62, bottom: 0 },
+
+/** The part of the page that holds the shared screen and the camera tiles. */
+const STAGE: Record<string, string> = {
+  google_meet: 'main',
+  teams: '[data-tid="modern-stage-wrapper"]',
 };
+/** Makes everything beside the stage invisible; it keeps its place, so the bot can still click it. */
+const showOnly = (stage: string): string => `:has(${stage}) > :not(${stage}):not(:has(${stage})) { opacity: 0 !important }`;
 
 // The bot's browser shows remote video at ~15 fps, so a faster grab only stores duplicate frames.
-export function ffmpegVideoArgs(display: string, x: number, y: number, w: number, h: number, lateSeconds: number): string[] {
+export function ffmpegVideoArgs(display: string, x: number, y: number, w: number, h: number): string[] {
   return [
     '-nostdin', '-loglevel', 'error',
     '-f', 'x11grab', '-draw_mouse', '0', '-framerate', '15',
     '-video_size', `${w}x${h}`, '-grab_x', String(x), '-grab_y', String(y), '-i', display,
-    // Audio already runs: hold the first picture for the time the video starts late.
-    '-vf', `tpad=start_duration=${lateSeconds.toFixed(3)}:start_mode=clone`,
     '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-maxrate', '1500k', '-bufsize', '3000k',
     '-g', '60', '-pix_fmt', 'yuv420p', '-threads', '1', '-an',
     '-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1',
   ];
 }
 
-export async function startVideoRecording(page: Page, inv: Invocation, log: (m: string) => void, stopping: AbortSignal): Promise<() => Promise<void>> {
+export async function startVideoRecording(page: Page, inv: Invocation, log: (m: string) => void): Promise<() => Promise<void>> {
   const url = inv.recordingUploadUrl;
   if (!url) return async () => {};
-  const startedAt = Date.now();
-  const bars = BARS[inv.platform];
-  const stopped = new Promise<null>((resolve) => stopping.addEventListener('abort', () => resolve(null)));
-  const chatLeft = bars ? await Promise.race([chatPanelLeft(page, inv.platform, CHAT_OPEN_MS), stopped]) : null;
-  if (stopping.aborted) return async () => {};
+  const stage = STAGE[inv.platform];
+  if (stage) await page.addStyleTag({ content: showOnly(stage) }).catch((e) => log(`video: could not hide the buttons: ${String(e)}`));
   // The page area on screen (the window sits at 0,0; browser UI is above the page). x264 needs even sizes.
   const r = await page.evaluate(() => {
     const w = globalThis as any;
     const border = (w.outerWidth - w.innerWidth) / 2;
     return { x: w.screenX + border, y: w.screenY + w.outerHeight - w.innerHeight - border, w: w.innerWidth, h: w.innerHeight };
   });
-  if (bars) {
-    r.y += bars.top;
-    r.h -= bars.top + bars.bottom;
-    r.w = chatLeft ?? r.w;
-  }
   const even = (n: number) => Math.max(2, Math.floor(n / 2) * 2);
-  const ff = spawn('ffmpeg', ffmpegVideoArgs(process.env.DISPLAY || ':99', r.x, r.y, even(r.w), even(r.h), (Date.now() - startedAt) / 1000), { stdio: ['ignore', 'pipe', 'pipe'] });
+  const ff = spawn('ffmpeg', ffmpegVideoArgs(process.env.DISPLAY || ':99', r.x, r.y, even(r.w), even(r.h)), { stdio: ['ignore', 'pipe', 'pipe'] });
   ff.stderr.on('data', (d: Buffer) => log(`video: ffmpeg: ${d.toString().trim()}`));
   ff.on('error', (e) => log(`video: ffmpeg failed: ${String(e)}`));
   const exited = new Promise<void>((resolve) => ff.on('close', () => resolve()));
