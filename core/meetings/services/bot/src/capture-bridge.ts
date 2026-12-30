@@ -606,8 +606,9 @@ export async function launchBrowser(inv: Invocation): Promise<BrowserSession> {
   // getAuthenticatedBrowserArgs() is the minimal clean set remote-browser uses for signed-in
   // joins; getJoinBrowserArgs() adds the fake-device / autoplay flags the join lane needs. The
   // join args win on conflict (later wins in Chromium arg parsing).
-  // Fixed window at 0,0 so the meeting video (video.ts) grabs a ~1280x720 page area.
-  const args = [...getAuthenticatedBrowserArgs(), ...getJoinBrowserArgs(), '--window-position=0,0', '--window-size=1280,860'];
+  // Fixed window at 0,0 for the meeting video (video.ts). Google Meet only sends a shared screen at the
+  // size the page shows it: this size, with camera tiles and chat, leaves it 1280x720.
+  const args = [...getAuthenticatedBrowserArgs(), ...getJoinBrowserArgs(), '--window-position=0,0', '--window-size=1760,1290'];
   // AIM-2918: Teams needs H.264 for the camera, which Playwright's Chromium lacks (Dockerfile).
   const executablePath = inv.platform === 'teams' ? '/opt/chrome-linux64/chrome' : undefined;
   const { context, page } = await launchPersistentBrowser({ dataDir, args, executablePath });
