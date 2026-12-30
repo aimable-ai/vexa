@@ -13,7 +13,7 @@ set -u
 export DISPLAY="${DISPLAY:-:99}"
 
 echo "[entrypoint] Starting Xvfb on ${DISPLAY}..."
-Xvfb "${DISPLAY}" -screen 0 1920x1300x24 >/tmp/xvfb.log 2>&1 &
+Xvfb "${DISPLAY}" -screen 0 1920x1080x24 >/tmp/xvfb.log 2>&1 &
 # Give Xvfb a moment to create the socket before anything attaches.
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   [ -e "/tmp/.X11-unix/X${DISPLAY#:}" ] && break

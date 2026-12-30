@@ -608,7 +608,7 @@ export async function launchBrowser(inv: Invocation): Promise<BrowserSession> {
   // join args win on conflict (later wins in Chromium arg parsing).
   // Fixed window at 0,0 for the meeting video (video.ts). Google Meet only sends a shared screen at the
   // size the page shows it: this size, with camera tiles, leaves it 1280x720.
-  const windowSize = inv.captureModes?.includes('video') ? '1760,1290' : '1280,860';
+  const windowSize = inv.captureModes?.includes('video') ? '1760,1050' : '1280,860';
   const args = [...getAuthenticatedBrowserArgs(), ...getJoinBrowserArgs(), '--window-position=0,0', `--window-size=${windowSize}`];
   // AIM-2918: Teams needs H.264 for the camera, which Playwright's Chromium lacks (Dockerfile).
   const executablePath = inv.platform === 'teams' ? '/opt/chrome-linux64/chrome' : undefined;
