@@ -78,7 +78,7 @@ const silentTile = new FakeElement('DIV', {
 }, silentVoice);
 silentVoice.parentElement = silentTile;
 const body = new FakeElement('BODY');
-const rafCallbacks: Array<() => void> = [];
+const checkCallbacks: Array<() => void> = [];
 
 const globalObject = globalThis as typeof globalThis & Record<string, unknown>;
 globalObject.HTMLElement = FakeElement;
@@ -86,11 +86,10 @@ globalObject.MutationObserver = class {
   observe(): void {}
   disconnect(): void {}
 };
-globalObject.requestAnimationFrame = (callback: () => void) => {
-  rafCallbacks.push(callback);
-  return rafCallbacks.length;
-};
-globalObject.cancelAnimationFrame = () => {};
+const realSetTimeout = globalThis.setTimeout;
+// The 100 ms speaker check is stepped by hand.
+globalObject.setTimeout = (callback: () => void, ms?: number) =>
+  ms === 100 ? checkCallbacks.push(callback) : realSetTimeout(callback, ms);
 globalObject.document = {
   body,
   querySelector: (selector: string) => selector === '[role="main"]' ? body : null,
@@ -158,8 +157,8 @@ if (
 await new Promise((resolve) => setTimeout(resolve, 520));
 tile.setNameSurface(new FakeElement('SPAN', { title: 'Alpha Example' }, null, 'Alpha Example'));
 voice.setClass('');
-const pendingRaf = rafCallbacks.splice(0);
-for (const callback of pendingRaf) callback();
+const pendingChecks = checkCallbacks.splice(0);
+for (const callback of pendingChecks) callback();
 await new Promise((resolve) => setTimeout(resolve, 20));
 if (hints.length !== 0) {
   throw new Error(
@@ -177,8 +176,8 @@ if (observations.length !== 2 || observations[1]?.edge !== 'end') {
 await new Promise((resolve) => setTimeout(resolve, 220));
 tile.setNameSurface(null);
 voice.setClass('vdi-frame-occlusion');
-const nextRaf = rafCallbacks.splice(0);
-for (const callback of nextRaf) callback();
+const nextChecks = checkCallbacks.splice(0);
+for (const callback of nextChecks) callback();
 await new Promise((resolve) => setTimeout(resolve, 20));
 if (observations.length !== 3 || observations[2]?.edge !== 'start') {
   throw new Error(
@@ -198,8 +197,8 @@ if (observations.length !== 3) {
   throw new Error(`C797_HEARTBEAT_RED: heartbeat duplicated unresolved observations: ${JSON.stringify(observations)}`);
 }
 voice.setClass('');
-const finalRaf = rafCallbacks.splice(0);
-for (const callback of finalRaf) callback();
+const finalChecks = checkCallbacks.splice(0);
+for (const callback of finalChecks) callback();
 await new Promise((resolve) => setTimeout(resolve, 20));
 if (
   hints.length !== 2
