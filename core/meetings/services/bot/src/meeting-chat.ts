@@ -15,7 +15,7 @@ export interface ChatPayload { sender: string; text: string; timestamp: number; 
 /** One message as scraped from the panel. `key` is stable per message (dedupe). */
 export interface ScrapedMessage { key: string; sender: string; text: string }
 
-/** Browser legs. `scrape` returns every message currently rendered in the chat panel. */
+/** Browser legs. `open` makes sure the page renders chat messages; `scrape` returns all of them. */
 export interface ChatPageOps {
   open(): Promise<boolean>;
   scrape(): Promise<ScrapedMessage[]>;
@@ -115,7 +115,7 @@ export function createMeetingChat(opts: MeetingChatOptions): MeetingChat {
     if (polling || stopped) return;
     polling = true;
     try {
-      // The panel only renders messages while open; a failed open is retried on the next poll.
+      // A failed open is retried on the next poll.
       if (!(await ops.open())) return;
       const messages = await ops.scrape();
       // Seed on the first open: only messages that appear after it are published (no history replay).
@@ -138,7 +138,8 @@ export function createMeetingChat(opts: MeetingChatOptions): MeetingChat {
     const parts = platform === 'google_meet' ? splitChatText(t, MEET_MAX_CHARS) : [t];
     for (const part of parts) {
       sent.push({ text: part, at: now() });
-      if (!(await ops.type(part))) { log(`send failed: ${part.slice(0, 60)}`); return; }
+      // false = the panel did not open and nothing was typed, so trying again can't send it twice.
+      if (!(await ops.type(part)) && !(await ops.type(part))) { log(`send failed: ${part.slice(0, 60)}`); return; }
       log(`sent: ${part.slice(0, 60)}`);
     }
   };
@@ -264,12 +265,15 @@ export function pageChatOps(page: Page, platform: string): ChatPageOps {
   const input = () => page.locator(sel.input.join(', ')).first();
   const inputVisible = () => input().isVisible().catch(() => false);
 
-  const chatButton = async () => {
-    for (const s of sel.button) {
-      const btn = page.locator(s).first();
-      if (await btn.isVisible().catch(() => false)) return btn;
+  const chatButton = async (waitMs = 0) => {
+    for (const end = Date.now() + waitMs; ;) {
+      for (const s of sel.button) {
+        const btn = page.locator(s).first();
+        if (await btn.isVisible().catch(() => false)) return btn;
+      }
+      if (page.isClosed() || Date.now() >= end) return null;
+      await page.waitForTimeout(250);
     }
-    return null;
   };
 
   const dismissPopup = async (): Promise<void> => {
@@ -282,19 +286,42 @@ export function pageChatOps(page: Page, platform: string): ChatPageOps {
     if (page.isClosed()) return false;
     // The chat button toggles: only click when the input is not already showing.
     if (await inputVisible()) return true;
-    const btn = await chatButton();
+    // Teams draws its buttons a few seconds after the join.
+    const btn = await chatButton(10_000);
     if (!btn) return false;
     if (!(await btn.click({ timeout: 3000 }).then(() => true, () => false))) {
       // Something covers the button (a popup after the join): close it, click again.
       await dismissPopup();
       await btn.click({ timeout: 3000 }).catch(() => {});
     }
-    return input().waitFor({ state: 'visible', timeout: 3000 }).then(() => true, () => false);
+    // Teams can take over 3 s to load the chat the first time; clicking again then would close it.
+    return input().waitFor({ state: 'visible', timeout: 10_000 }).then(() => true, () => false);
   };
 
-  // The watcher and a send can open at the same time; a second click would close the panel again.
-  let opening: Promise<boolean> | null = null;
-  const open = (): Promise<boolean> => (opening ??= openPanel().finally(() => { opening = null; }));
+  // The page keeps rendering new messages after the panel was opened once and closed again, so the bot
+  // closes it: the meeting then gets the full width in the recording.
+  // Meet ignores a click on the chat button in the first ~300 ms after closing, hence the pause.
+  const closePanel = async (): Promise<void> => {
+    if (!(await inputVisible())) return;
+    await (await chatButton())?.click({ timeout: 3000 }).catch(() => {});
+    await input().waitFor({ state: 'hidden', timeout: 3000 }).catch(() => {});
+    await page.waitForTimeout(500);
+  };
+
+  // The watcher and a send can use the panel at the same time; a second click would toggle it back.
+  let busy: Promise<unknown> = Promise.resolve();
+  const alone = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = busy.then(fn);
+    busy = run.catch(() => {});
+    return run;
+  };
+  const open = (): Promise<boolean> => alone(async () => {
+    // Opened before and closed again. A panel that is still showing (a failed close) gets closed below.
+    if (await input().count().catch(() => 0) && !(await inputVisible())) return true;
+    const ok = await openPanel();
+    await closePanel();
+    return ok;
+  });
 
   return {
     open,
@@ -302,23 +329,27 @@ export function pageChatOps(page: Page, platform: string): ChatPageOps {
       if (page.isClosed()) return [];
       return page.evaluate(platform === 'teams' ? scrapeTeams : scrapeMeet);
     },
-    async type(text: string) {
-      if (!(await open())) return false;
-      const box = input();
-      if (!(await box.click({ timeout: 3000 }).then(() => true, () => false))) {
-        // A popup can also appear mid-meeting, over the open panel.
-        await dismissPopup();
-        await box.click({ timeout: 3000 });
+    type: (text: string) => alone(async () => {
+      if (!(await openPanel())) return false;
+      try {
+        const box = input();
+        if (!(await box.click({ timeout: 3000 }).then(() => true, () => false))) {
+          // A popup can also appear mid-meeting, over the open panel.
+          await dismissPopup();
+          await box.click({ timeout: 3000 });
+        }
+        if (platform === 'teams') {
+          // Real key events so Teams' editor registers the text (proven in 0.10).
+          await page.keyboard.type(text, { delay: 10 });
+        } else {
+          await box.fill(text);
+        }
+        await page.waitForTimeout(150);
+        await page.keyboard.press('Enter');
+      } finally {
+        await closePanel();
       }
-      if (platform === 'teams') {
-        // Real key events so Teams' editor registers the text (proven in 0.10).
-        await page.keyboard.type(text, { delay: 10 });
-      } else {
-        await box.fill(text);
-      }
-      await page.waitForTimeout(150);
-      await page.keyboard.press('Enter');
       return true;
-    },
+    }),
   };
 }

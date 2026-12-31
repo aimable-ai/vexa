@@ -14,15 +14,15 @@
  *   services/vexa-bot/core/src/index.ts:
  *     • launch (authenticated, persistent context + S3 restore)  → index.ts:2313–2347
  *     • the per-speaker bridge binding + page-side capture wiring → index.ts:1930, 1947–1957
- *     • the Node-side frame callback shape (speakerIndex, number[]) → index.ts:1598–1605
+ *     • the Node-side frame callback shape (speakerIndex, samples) → index.ts:1598–1605
  *     • the speak path (Redis act → meeting-UI mic unmute → PulseAudio tts_sink) → index.ts:595, 1039–1059
  *
  * Isolation note: the page-side capture module (@vexa/gmeet-capture / @vexa/capture-codec) is
  * NOT a bot dependency (gate:isolation) — it is a BROWSER bundle loaded into the page at runtime
  * (production's `window.VexaBrowserUtils`, installed via addInitScript of the prebuilt
  * browser-utils.global.js). The Node side here imports nothing from those packages; PCM frames
- * cross as plain `(speakerIndex: number, samples: number[])` over `page.exposeFunction`, exactly
- * as production does, so the bot's import surface stays within the gate.
+ * cross as `(speakerIndex: number, samples: string)` (base64 of 16-bit samples) over
+ * `page.exposeFunction`, so the bot's import surface stays within the gate.
  */
 import { buildVirtualCameraInitScript, resolveAvatarDataUri, wantsVirtualCamera } from './virtual-camera.js';
 import {
@@ -606,8 +606,11 @@ export async function launchBrowser(inv: Invocation): Promise<BrowserSession> {
   // getAuthenticatedBrowserArgs() is the minimal clean set remote-browser uses for signed-in
   // joins; getJoinBrowserArgs() adds the fake-device / autoplay flags the join lane needs. The
   // join args win on conflict (later wins in Chromium arg parsing).
-  // Fixed window at 0,0 so the meeting video (video.ts) grabs a ~1280x720 page area.
-  const args = [...getAuthenticatedBrowserArgs(), ...getJoinBrowserArgs(), '--window-position=0,0', '--window-size=1280,860'];
+  // Fixed window at 0,0 for the meeting video (video.ts). Google Meet only sends a shared screen at the
+  // size the page shows it: these sizes, with camera tiles, leave it 1280x720 (Meet in its Sidebar layout).
+  const windowSize = !inv.captureModes?.includes('video') ? '1280,860'
+    : inv.platform === 'google_meet' ? '1536,1060' : '1760,1050';
+  const args = [...getAuthenticatedBrowserArgs(), ...getJoinBrowserArgs(), '--window-position=0,0', `--window-size=${windowSize}`];
   // AIM-2918: Teams needs H.264 for the camera, which Playwright's Chromium lacks (Dockerfile).
   const executablePath = inv.platform === 'teams' ? '/opt/chrome-linux64/chrome' : undefined;
   const { context, page } = await launchPersistentBrowser({ dataDir, args, executablePath });
@@ -734,9 +737,20 @@ async function countOthers(page: Page, botName: string): Promise<number | undefi
   }, botName).catch(() => undefined);
 }
 
+/** Undoes the page's pcmToBase64 (@vexa/gmeet-capture). */
+export function pcmFromBase64(samples: string): Float32Array {
+  const b = Buffer.from(samples, 'base64');
+  const pcm = new Float32Array(b.length >> 1);
+  for (let i = 0; i < pcm.length; i++) {
+    const s = b.readInt16LE(i * 2);
+    pcm[i] = s < 0 ? s / 0x8000 : s / 0x7fff;
+  }
+  return pcm;
+}
+
 /**
  * Wire the page-side capture to pipeline.feedAudio. Exposes the Node bridge binding
- * `__vexaPerSpeakerAudioData(speakerIndex, samples[], tsMs?)` and starts the in-page capture
+ * `__vexaPerSpeakerAudioData(speakerIndex, samples, tsMs?)` and starts the in-page capture
  * (preferring the shared VexaBrowserUtils module, with production's inline fallback). For the
  * mixed lane (Zoom/Teams) it instead pumps the single mixed stream + active-speaker hints.
  * Returns a stop fn that tears the page-side capture down.
@@ -771,11 +785,11 @@ export async function startCaptureBridge(
   const noAudioAlarm = createNoAudioAlarm();
 
   // ── Node-side frame sink: one capture.v1 frame crossing the Playwright boundary. ──
-  // The page serializes PCM as a plain number[] (Array.from(Float32Array)); we restore the
+  // The page sends PCM as base64 16-bit samples (pcmToBase64); we restore the
   // Float32Array and stamp the capture time if the page didn't supply one (production stamps
   // Date.now() on the Node side — index.ts:1598–1605).
-  const onPerSpeakerAudio = (speakerIndex: number, samples: number[], tsMs?: number): void => {
-    const pcm = new Float32Array(samples);
+  const onPerSpeakerAudio = (speakerIndex: number, samples: string, tsMs?: number): void => {
+    const pcm = pcmFromBase64(samples);
     const ts = tsMs ?? Date.now();
     observeRemoteAudio(pcm);
     tee(speakerIndex, pcm, ts);                                 // O-TEL-1: tap BEFORE the pipeline
@@ -784,8 +798,8 @@ export async function startCaptureBridge(
     else pipeline.feedAudio(speakerIndex, undefined, pcm, ts); // glow name is bound page-side in the v1 producer; channel index here
   };
   // gmeet: the v1 producer stamps the glow name page-side; this named variant carries it through.
-  const onNamedAudio = (channel: number, glowName: string | undefined, samples: number[], tsMs?: number): void => {
-    const pcm = new Float32Array(samples);
+  const onNamedAudio = (channel: number, glowName: string | undefined, samples: string, tsMs?: number): void => {
+    const pcm = pcmFromBase64(samples);
     const ts = tsMs ?? Date.now();
     observeRemoteAudio(pcm);
     tee(channel, pcm, ts, glowName);                            // O-TEL-1: tap BEFORE the pipeline
@@ -969,7 +983,7 @@ export async function startCaptureBridge(
             if (pcm.length && Math.sqrt(sum / pcm.length) >= mainAudioEnergyRms) {
               w.__vexaMixEnergeticMs = (w.__vexaMixEnergeticMs || 0) + (pcm.length / 16000) * 1000;
             }
-            w.__vexaPerSpeakerAudioData(0, Array.from(pcm));
+            w.__vexaPerSpeakerAudioData(0, w.VexaBrowserUtils.pcmToBase64(pcm));
           };
           Promise.resolve(w.VexaBrowserUtils.createMixedAudioCapture(w.__vexaMixDest.stream, meterAndForward))
             .then((cap: any) => {
@@ -1175,8 +1189,8 @@ export async function startCaptureBridge(
           const lit: string[] = viaCsrc ? [] : (w.__vexaGmeetSpeakers?.litNames?.() ?? []);
           const name = viaCsrc ?? (lit.length === 1 ? lit[0] : undefined);
           naming[viaCsrc ? 'csrc' : name ? 'glow' : 'none']++;
-          if (name) w.__vexaNamedAudioData(index, name, Array.from(pcm), Date.now());
-          else w.__vexaPerSpeakerAudioData(index, Array.from(pcm), Date.now());
+          if (name) w.__vexaNamedAudioData(index, name, w.VexaBrowserUtils.pcmToBase64(pcm), Date.now());
+          else w.__vexaPerSpeakerAudioData(index, w.VexaBrowserUtils.pcmToBase64(pcm), Date.now());
         },
       });
       await w.__vexaGmeetCapture.start();

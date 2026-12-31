@@ -12,8 +12,8 @@
  * bot import (gate:isolation) — it is a BROWSER bundle loaded into the meeting page
  * at runtime. capture-bridge.ts injects this file via addInitScript so that
  * `window.VexaBrowserUtils.*` is present on every navigation; the Node side imports
- * nothing from those packages (PCM crosses the Playwright boundary as plain
- * `(speakerIndex, number[])` over page.exposeFunction).
+ * nothing from those packages (PCM crosses the Playwright boundary as
+ * `(speakerIndex, base64 of 16-bit samples)` over page.exposeFunction).
  *
  * THE CONTRACT (what capture-bridge.ts calls on window.VexaBrowserUtils):
  *   • createGmeetCapture({ log, onAudio })        — gmeet lane per-channel PCM
@@ -69,6 +69,7 @@ import {
   pickBoundName,
   GmeetChannelBinder,
   createPcmCaptureNode,
+  pcmToBase64,
 } from ${JSON.stringify(GMEET)};
 import {
   createMixedAudioCapture,
@@ -102,6 +103,7 @@ const VexaBrowserUtils = {
   pickBoundName,
   GmeetChannelBinder,
   createPcmCaptureNode,
+  pcmToBase64,               // capture-bridge.ts: audio crosses to Node as base64 16-bit samples
   // ── mixed lane (zoom/teams single combined stream) ──
   createMixedAudioCapture,   // capture-bridge.ts: w.VexaBrowserUtils.createMixedAudioCapture
   installRemoteAudioHook,
