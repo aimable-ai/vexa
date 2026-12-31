@@ -96,13 +96,13 @@ const hasMainAudio = (s: StreamLike): boolean => (s.getAudioTracks?.() || []).so
 const isLive = (s: StreamLike): boolean => (s.getAudioTracks?.() || []).some((t) => t?.readyState !== 'ended');
 
 /** The live mix. When Teams reconnects a call, the old mix ends and the new one's TRACK id is a plain
- *  uuid; only its STREAM id still says mainAudio. Go by the stream id only after such a reconnect (at
- *  the start the redundant track carries it too) and take the newest. */
+ *  uuid; only its STREAM id still says mainAudio. The redundant track's stream id says so too, so go by
+ *  the stream id only after a reconnect, and then take every live one: doubled sound beats silence. */
 function liveMix(streams: StreamLike[]): StreamLike[] {
   const main = streams.filter(hasMainAudio);
   const live = main.filter(isLive);
   if (live.length || !main.length) return live;
-  return streams.filter((s) => isMain(s.id) && isLive(s)).slice(-1);
+  return streams.filter((s) => isMain(s.id) && isLive(s));
 }
 
 const trackIdsOf = (streams: StreamLike[]): string[] =>
