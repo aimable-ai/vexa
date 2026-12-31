@@ -265,12 +265,15 @@ export function pageChatOps(page: Page, platform: string): ChatPageOps {
   const input = () => page.locator(sel.input.join(', ')).first();
   const inputVisible = () => input().isVisible().catch(() => false);
 
-  const chatButton = async () => {
-    for (const s of sel.button) {
-      const btn = page.locator(s).first();
-      if (await btn.isVisible().catch(() => false)) return btn;
+  const chatButton = async (waitMs = 0) => {
+    for (const end = Date.now() + waitMs; ;) {
+      for (const s of sel.button) {
+        const btn = page.locator(s).first();
+        if (await btn.isVisible().catch(() => false)) return btn;
+      }
+      if (page.isClosed() || Date.now() >= end) return null;
+      await page.waitForTimeout(250);
     }
-    return null;
   };
 
   const dismissPopup = async (): Promise<void> => {
@@ -283,7 +286,8 @@ export function pageChatOps(page: Page, platform: string): ChatPageOps {
     if (page.isClosed()) return false;
     // The chat button toggles: only click when the input is not already showing.
     if (await inputVisible()) return true;
-    const btn = await chatButton();
+    // Teams draws its buttons a few seconds after the join.
+    const btn = await chatButton(10_000);
     if (!btn) return false;
     if (!(await btn.click({ timeout: 3000 }).then(() => true, () => false))) {
       // Something covers the button (a popup after the join): close it, click again.
