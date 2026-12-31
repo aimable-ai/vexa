@@ -818,6 +818,7 @@ export function createTeamsSpeakers(opts: TeamsSpeakersOptions): TeamsSpeakers {
   // ── State machine (200ms hysteresis, signal-required) ──
   const states = new Map<string, { state: SpeakingState; hasSignal: boolean; lastChangeTime: number }>();
   const MIN_STATE_CHANGE_MS = 200;
+  const CHECK_MS = 100;
 
   function updateState(id: string, r: { isSpeaking: boolean; hasSignal: boolean }): boolean {
     const current = states.get(id);
@@ -850,11 +851,10 @@ export function createTeamsSpeakers(opts: TeamsSpeakersOptions): TeamsSpeakers {
   //    `class-token-delta` are EDGES — they answer "did something just change",
   //    which is true on exactly the one sample that observes the change and
   //    false on every sample in between. Speaking is a level, so an edge used
-  //    raw makes the state machine oscillate at the sampling rate; with rAF at
-  //    ~60fps and a voice bar updating every ~150ms only 1 sample in 9 reads
-  //    speaking. The 200ms hysteresis then admits an alternating transition
-  //    roughly every 200ms, and because the 300ms debounce is LONGER than that,
-  //    every pending emit is cancelled by the opposite transition before it can
+  //    raw makes the state machine oscillate at the sampling rate: with a voice
+  //    bar updating every ~150ms, samples in between read silent. The 200ms
+  //    hysteresis then admits an alternating transition roughly every 200ms,
+  //    and because the 300ms debounce is LONGER than that, every pending emit is cancelled by the opposite transition before it can
   //    fire. Measured, twice — a real headless-Chromium run and a shim at a
   //    realistic frame cadence: transitions=3, indicator-fired x3, onSpeaking
   //    NEVER called, no SPEAKER_START line at all. Diagnostics alive, hint path
@@ -1134,7 +1134,7 @@ export function createTeamsSpeakers(opts: TeamsSpeakersOptions): TeamsSpeakers {
 
   // ── Observer system ──
   const observers = new Map<HTMLElement, MutationObserver[]>();
-  const rafHandles = new Map<string, number>();
+  const checkTimers = new Map<string, number>();
   const speakingStates = new Map<string, SpeakingState>();
   // One diagnostic episode per participant: a bootstrap-silent tile is not an
   // identity failure, and a 2s heartbeat is not a fresh edge. A real unresolved
@@ -1220,14 +1220,17 @@ export function createTeamsSpeakers(opts: TeamsSpeakersOptions): TeamsSpeakers {
     }
   }
 
-  function scheduleRAFCheck(identity: Identity): void {
+  // The observers catch changes on the tile itself; this catches the rest (a class on an ancestor).
+  // Every 100 ms, not every frame: checking per frame makes Chrome redraw the page 60 times a second.
+  function scheduleCheck(identity: Identity): void {
     const check = () => {
       if (destroyed) return;
       if (!identity.element.isConnected) { removeParticipant(identity); return; }
       checkAndEmit(identity);
-      rafHandles.set(identity.id, requestAnimationFrame(check));
+      next();
     };
-    rafHandles.set(identity.id, requestAnimationFrame(check));
+    const next = () => { checkTimers.set(identity.id, setTimeout(check, CHECK_MS) as unknown as number); };
+    next();
   }
 
   function removeParticipant(identity: Identity): void {
@@ -1236,8 +1239,8 @@ export function createTeamsSpeakers(opts: TeamsSpeakersOptions): TeamsSpeakers {
     if (states.get(identity.id)?.state === 'speaking') emit('silent', identity);
     const obs = observers.get(identity.element);
     if (obs) { obs.forEach(o => o.disconnect()); observers.delete(identity.element); }
-    const raf = rafHandles.get(identity.id);
-    if (raf !== undefined) { cancelAnimationFrame(raf); rafHandles.delete(identity.id); }
+    const timer = checkTimers.get(identity.id);
+    if (timer !== undefined) { clearTimeout(timer); checkTimers.delete(identity.id); }
     states.delete(identity.id);
     speakingStates.delete(identity.id);
     signalMemory.delete(identity.element);
@@ -1269,7 +1272,7 @@ export function createTeamsSpeakers(opts: TeamsSpeakersOptions): TeamsSpeakers {
     });
     containerObserver.observe(element, { childList: true, subtree: true });
     observers.set(element, [voiceObserver, containerObserver]);
-    scheduleRAFCheck(identity);
+    scheduleCheck(identity);
     checkAndEmit(identity);
   }
 
@@ -1483,8 +1486,8 @@ export function createTeamsSpeakers(opts: TeamsSpeakersOptions): TeamsSpeakers {
       bodyObserver.disconnect();
       for (const obs of observers.values()) obs.forEach(o => o.disconnect());
       observers.clear();
-      for (const raf of rafHandles.values()) cancelAnimationFrame(raf);
-      rafHandles.clear();
+      for (const t of checkTimers.values()) clearTimeout(t);
+      checkTimers.clear();
       for (const t of debounceTimers.values()) clearTimeout(t);
       debounceTimers.clear();
       states.clear();

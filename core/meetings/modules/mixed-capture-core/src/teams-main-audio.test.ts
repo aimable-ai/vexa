@@ -118,5 +118,21 @@ const stream = (...ids: string[]): StreamLike => ({ getAudioTracks: () => ids.ma
     rescans.every((r) => r.observation?.kind === 'main-audio-silent'));
 }
 
+// ── 10. Teams reconnected the call (seen live 2026-12-31): the old mix has ended, the new one says
+//        mainAudio only in its stream id. Picking the ended mix left the bot deaf for the rest of the call. ──
+{
+  const s = (id: string, track: string, readyState: string): StreamLike => ({ id, getAudioTracks: () => [{ id: track, readyState }] });
+  const redundant = (state: string): StreamLike => s('mainAudio-43202', 'a5f5ead2', state);
+  const at = { firstMissMs: null, nowMs: 1_000_000 };
+  const start = [redundant('live'), s('mainAudio-22101', 'mainAudio-22101', 'live')];
+  check('before a reconnect only the track named mainAudio is picked',
+    selectTeamsMixStreams(start, at).streams.length === 1 && selectTeamsMixStreams(start, at).streams[0] === start[1]);
+
+  const again = [redundant('ended'), s('mainAudio-22101', 'mainAudio-22101', 'ended'), s('mainAudio-131206', 'a7ca632a', 'live')];
+  const r = selectTeamsMixStreams(again, at);
+  check('after a reconnect the new mix is picked', r.outcome === 'main-audio' && r.streams.length === 1 && r.streams[0] === again[2],
+    `${r.outcome} n=${r.streams.length}`);
+}
+
 if (failed) { console.error(`\n❌ teams-main-audio: ${failed} check(s) FAILED.`); process.exit(1); }
 console.log('\n✅ teams-main-audio: the mix wins when present; when the selector finds nothing it fails OPEN and keeps saying so.');

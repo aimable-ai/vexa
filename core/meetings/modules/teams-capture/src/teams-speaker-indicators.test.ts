@@ -1,7 +1,7 @@
 /**
  * teams-capture L2 — Gate A (coverage) + Gate B (candidate speaking indicators).
  *
- * Offline, no browser: an in-memory DOM shim, a hand-driven requestAnimationFrame
+ * Offline, no browser: an in-memory DOM shim, a hand-driven check timer
  * and an INJECTED clock, so the 60s indicator-silent window is exercised without
  * sleeping for a minute.
  *
@@ -94,11 +94,12 @@ const g = globalThis as any;
 g.HTMLElement = FakeEl;
 g.MutationObserver = class { observe(): void {} disconnect(): void {} };
 
-let rafQueue: Array<() => void> = [];
-g.requestAnimationFrame = (cb: () => void): number => { rafQueue.push(cb); return rafQueue.length; };
-g.cancelAnimationFrame = (): void => {};
-/** Drive one animation frame for every tile currently scheduled. */
-function frame(): void { const pending = rafQueue; rafQueue = []; for (const cb of pending) cb(); }
+let checkQueue: Array<() => void> = [];
+const CHECK_MS = 100;
+const realSetTimeout = globalThis.setTimeout;
+g.setTimeout = (cb: () => void, ms?: number): unknown => (ms === CHECK_MS ? checkQueue.push(cb) : realSetTimeout(cb, ms));
+/** Run one check for every tile currently scheduled. */
+function frame(): void { const pending = checkQueue; checkQueue = []; for (const cb of pending) cb(); }
 const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 5));
 
 /** One participant tile: `[data-stream-type][data-tid="<name>"]` wrapper (Teams'
@@ -163,7 +164,7 @@ function start(tiles: FakeEl[], overrides: Record<string, unknown> = {}): Harnes
     outlineAtomsOnly?: boolean;
   };
   installDocument(tiles, panelRows, { streamWrappersOnly, outlineAtomsOnly });
-  rafQueue = [];
+  checkQueue = [];
   let clock = 1_700_000_000_000;
   const hints: Array<{ name: string; id: string; isEnd: boolean }> = [];
   const observations: TeamsProducerObservation[] = [];
@@ -720,24 +721,24 @@ const ofType = (observations: TeamsProducerObservation[], type: string): TeamsPr
 
 // ── 6. REALISTIC CADENCE — the shape every other block above was blind to ────
 // Every check above drives exactly ONE sample per DOM change. A real page does
-// not: rAF samples at ~60fps while a voice bar updates every ~150ms, so ~8 of
-// every 9 samples observe no change at all. That gap is where the hint path
+// not: it samples every 100 ms while a voice bar updates every ~150ms, so some
+// samples observe no change at all. That gap is where the hint path
 // died — the level flapped, and because the 300ms debounce is longer than the
 // 200ms hysteresis, each pending emit was cancelled by the opposite transition.
 // Measured before the fix, here and in headless Chromium alike: transitions=3,
 // indicator-fired x3, onSpeaking never called.
 //
-// So this block uses REAL timers, a REAL 16ms frame interval and the REAL 300ms
+// So this block uses REAL timers, the REAL 100ms interval and the REAL 300ms
 // debounce and wall clock. It is the only block whose failure mode matches
 // production, which is why it does not get to use the injected clock.
 {
   const { tile, outline } = makeTile('cadence', 'Alice Real', { outline: true });
   installDocument([tile]);
-  rafQueue = [];
+  checkQueue = [];
   const hints: Array<{ name: string; isEnd: boolean }> = [];
   const observations: TeamsProducerObservation[] = [];
   const logs: string[] = [];
-  const frameTimer = setInterval(frame, 16);          // the ~60fps sampler
+  const frameTimer = setInterval(frame, CHECK_MS);    // the page's own cadence
   const watcher = createTeamsSpeakers({
     selfName: 'Vexa',                                  // default debounceMs (300)
     heartbeatMs: 100_000,

@@ -3,7 +3,7 @@
  * createTeamsChat (sender/body extraction, group-header climb, aria fallback
  * "Name, 10:42 AM, …", trailing-timestamp strip) against an in-memory DOM shim,
  * and pins the exported selector arrays (the module's public WHO-signal surface).
- * The blue-square speaker detector is MutationObserver/RAF-driven → live-validated.
+ * The blue-square speaker detector is MutationObserver/timer-driven → live-validated.
  * Run: npm test  or  npx tsx src/teams-capture.test.ts
  */
 import {
