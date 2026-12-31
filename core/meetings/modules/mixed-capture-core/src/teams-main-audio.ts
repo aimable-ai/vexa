@@ -25,8 +25,8 @@
  */
 
 /** The shape this needs from a MediaStream — anything exposing audio tracks with ids. */
-export interface AudioTrackLike { id?: string }
-export interface StreamLike { getAudioTracks?: () => AudioTrackLike[] }
+export interface AudioTrackLike { id?: string; readyState?: string }
+export interface StreamLike { id?: string; getAudioTracks?: () => AudioTrackLike[] }
 
 /** Emitted whenever the mix is absent past the grace window and capture falls back to all tracks. */
 export interface MainAudioAbsentObservation {
@@ -91,8 +91,19 @@ export function mainAudioProvedSilent(
   return nowMs - captureStartedMs >= silenceMs;
 }
 
-const hasMainAudio = (s: StreamLike): boolean =>
-  (s.getAudioTracks?.() || []).some((t) => String(t?.id || '').toLowerCase().startsWith('mainaudio'));
+const isMain = (id?: string): boolean => String(id || '').toLowerCase().startsWith('mainaudio');
+const hasMainAudio = (s: StreamLike): boolean => (s.getAudioTracks?.() || []).some((t) => isMain(t?.id));
+const isLive = (s: StreamLike): boolean => (s.getAudioTracks?.() || []).some((t) => t?.readyState !== 'ended');
+
+/** The live mix. When Teams reconnects a call, the old mix ends and the new one's TRACK id is a plain
+ *  uuid; only its STREAM id still says mainAudio. Go by the stream id only after such a reconnect (at
+ *  the start the redundant track carries it too) and take the newest. */
+function liveMix(streams: StreamLike[]): StreamLike[] {
+  const main = streams.filter(hasMainAudio);
+  const live = main.filter(isLive);
+  if (live.length || !main.length) return live;
+  return streams.filter((s) => isMain(s.id) && isLive(s)).slice(-1);
+}
 
 const trackIdsOf = (streams: StreamLike[]): string[] =>
   (streams || [])
@@ -113,7 +124,7 @@ export function selectTeamsMixStreams(
   { firstMissMs, nowMs, graceMs = TEAMS_MAIN_AUDIO_GRACE_MS, mainAudioSilent = false, mainAudioCapturedMs = 0 }:
     { firstMissMs: number | null; nowMs: number; graceMs?: number; mainAudioSilent?: boolean; mainAudioCapturedMs?: number },
 ): TeamsMixSelection {
-  const main = (streams || []).filter(hasMainAudio);
+  const main = liveMix(streams || []);
   if (main.length && !mainAudioSilent) return { streams: main, outcome: 'main-audio' };
 
   // The mix is THERE but proved silent: take everything instead. Doubled words are recoverable;
